@@ -299,7 +299,10 @@ def sync(root):
             path.parent.mkdir(parents=True, exist_ok=True)
             remove(path)  # an old link, our copy, or the text file Git leaves on Windows
             try:
-                path.symlink_to(value, target_is_directory=True)
+                path.symlink_to(Path(value), target_is_directory=True)  # Path: Windows needs backslashes
+                if not path.is_dir():
+                    path.unlink()
+                    raise OSError("the link does not open")
             except OSError:  # Windows without the right to create links
                 shutil.copytree((path.parent / value).resolve(), path)
                 (path / COPIED).touch()

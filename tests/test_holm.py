@@ -128,6 +128,20 @@ class Adapters(Project):
             self.assertEqual(holm.sync(self.root), ([".claude/skills/fix-bug"], []))
             self.assertTrue(copy.is_file())
 
+    def test_a_link_that_does_not_open_becomes_a_copy(self):
+        original = Path.symlink_to
+
+        def broken(path, target, target_is_directory=False):
+            original(path, str(target) + "-missing", target_is_directory)
+        try:
+            original(self.root / "probe", self.root)
+        except OSError:
+            self.skipTest("links are not available")
+        with unittest.mock.patch.object(Path, "symlink_to", broken):
+            self.install(skills={"fix-bug"})
+        self.assertTrue((self.root / ".claude/skills/fix-bug/SKILL.md").is_file())
+        self.assertEqual(holm.drift(self.root), [])
+
     @unittest.skipIf(os.name == "nt", "hook commands use sh syntax")
     def test_generated_commands_work_from_a_subfolder(self):
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
