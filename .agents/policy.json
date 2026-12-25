@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "runs": ".agents/runs",
+  "commands": [
+    {"id": "publish-code", "run": ["git push", "gh pr create", "gh pr merge", "gh pr comment", "gh pr review", "gh issue create", "gh issue comment", "gh release create", "gh repo create", "gh repo edit", "gh workflow run", "glab mr create", "glab mr merge"], "action": "ask", "reason": "This is visible to other people. Confirm the exact target first."},
+    {"id": "publish-package", "run": ["npm publish", "pnpm publish", "yarn publish", "twine upload", "uv publish", "poetry publish", "cargo publish", "gem push", "docker push"], "action": "ask", "reason": "Published packages are hard to take back."},
+    {"id": "change-infrastructure", "run": ["terraform apply", "terraform destroy", "tofu apply", "tofu destroy", "pulumi up", "pulumi destroy", "kubectl apply", "kubectl delete", "kubectl scale", "helm install", "helm upgrade", "helm uninstall"], "action": "ask", "reason": "This changes running systems."},
+    {"id": "delete-remote", "run": ["gh repo delete", "gh release delete", "gh secret set", "gh secret delete"], "action": "deny", "reason": "A person does this by hand."},
+    {"id": "discard-work", "run": ["git reset"], "with": ["--hard"], "action": "ask", "reason": "This can drop uncommitted work, including work that is not yours. Check git status first."},
+    {"id": "discard-files", "run": ["git clean", "git restore", "git stash drop", "git stash clear"], "action": "ask", "reason": "This can drop work that exists nowhere else."},
+    {"id": "discard-changes", "run": ["git checkout"], "with": ["--", "-f", "--force"], "action": "ask", "reason": "This overwrites uncommitted changes."},
+    {"id": "delete-branch", "run": ["git branch"], "with": ["-D"], "action": "ask", "reason": "The branch may hold unmerged commits."},
+    {"id": "skip-checks", "run": ["git commit", "git push", "git merge"], "with": ["--no-verify"], "action": "deny", "reason": "Do not skip repository checks. Fix the failure or report it."},
+    {"id": "delete-everything", "run": ["rm"], "with": ["-r", "-R", "--recursive"], "targets": ["/", "/*", "~", "~/", "$HOME", "$HOME/", ".", "./", "..", "../", "*", "./*"], "action": "deny", "reason": "The target is too broad. Name the exact folder."}
+  ],
+  "pipes": [
+    {"id": "remote-script", "from": ["curl", "wget"], "to": ["sh", "bash", "zsh", "python", "python3", "node", "ruby", "perl"], "action": "ask", "reason": "This runs code from the network unread. Save it, read it, then run it."}
+  ],
+  "paths": [
+    {"id": "secret-files", "paths": ["**/.env", "**/*.pem", "**/*.p12", "**/id_rsa", "**/id_ed25519", "**/.netrc", "**/.pypirc", "**/.aws/credentials", "**/.ssh/**", "**/.gnupg/**", "**/.kube/config", "**/.docker/config.json", "**/.codex/auth.json", "**/.claude/.credentials.json", "**/gh/hosts.yml"], "read": "deny", "write": "deny", "reason": "This file normally holds secrets. Ask the person for what you need without its value."},
+    {"id": "env-variants", "paths": ["**/.env.*"], "except": ["**/.env.example", "**/.env.sample", "**/.env.template", "**/.env.test"], "read": "deny", "write": "deny", "reason": "Environment files may hold secrets. Work from .env.example."},
+    {"id": "guard-files", "paths": [".agents/policy.json", ".agents/bin/**", ".agents/hooks.json", ".claude/settings.json", ".claude/settings.local.json", ".codex/**"], "write": "ask", "reason": "This file limits what agents may do. A person approves changes to it."},
+    {"id": "git-internals", "paths": ["**/.git/config", "**/.git/hooks/**"], "write": "ask", "reason": "Git runs programs named in these files."}
+  ],
+  "content": [
+    {"id": "secret-value", "regex": ["-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----", "\\bAKIA[0-9A-Z]{16}\\b", "\\bgh[pousr]_[A-Za-z0-9]{36,}", "\\bgithub_pat_[A-Za-z0-9_]{50,}", "\\bglpat-[A-Za-z0-9_-]{20,}", "\\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{32,}", "\\bxox[abprs]-[A-Za-z0-9-]{20,}", "\\bnpm_[A-Za-z0-9]{36}\\b", "\\bAIza[0-9A-Za-z_-]{35}\\b"], "action": "deny", "reason": "This looks like a live credential. Use an environment variable or a secret store."}
+  ],
+  "tools": [
+    {"id": "connector-delete", "match": ["mcp__*__*delete*", "mcp__*__*remove*", "mcp__*__*destroy*"], "action": "ask", "reason": "A connector is about to delete something outside this repository."},
+    {"id": "connector-send", "match": ["mcp__*__send*", "mcp__*__reply*", "mcp__*__post*", "mcp__*__publish*"], "action": "ask", "reason": "Other people may see this. Confirm the recipient and the text first."}
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "agentholm": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 .agents/bin/guard.py --harness antigravity",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
