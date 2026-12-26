@@ -18,6 +18,10 @@ Codes in the last column refer to the [OWASP Top 10 for Agentic Applications](ht
 | Running code from the network unread | "ask" for `curl … \| sh` | ASI04, ASI05 |
 | Hidden instructions in skills and rules | `doctor` reports invisible characters | ASI01, ASI06 |
 | An agent loosening its own limits | "ask" for the policy, the guard and agent settings | ASI10 |
+| A harmful or damaged update | `update` accepts only skills and subagents, from disk. It refuses links, `..`, unlisted files, wrong hashes and invisible characters, and shows the text with `--dry-run` | ASI01, ASI04 |
+| An update that loosens the limits | The policy, `.agents/bin/`, hooks and guard cases are closed to every package, whatever channel it names | ASI10 |
+| An interrupted or wrong update | Earlier files are kept first. A failed update is undone; `rollback` returns the exact files | ASI02 |
+| A new release silently undoing an update | `init` keeps skills and subagents with an active update, and names the files and the update | ASI02 |
 | "Done" without proof | Run records require validation | ASI09 |
 
 ## What it does not cover
@@ -27,9 +31,13 @@ Codes in the last column refer to the [OWASP Top 10 for Agentic Applications](ht
 - **Reads by search.** A recursive search over a folder can print a secret file inside it.
 - **Connectors.** Rules see a tool's name, not what the call would do.
 - **Unknown secrets.** Patterns know common key formats only.
+- **The author of an update.** Packages are not signed. Hashes show damage, not who made the package. Its text can still mislead an agent, so read it before you install it.
+- **Tampering with kept files.** `rollback` notices a damaged copy. It does not protect `.agents/state/` from a program that rewrites the copy and the history together.
+- **Updates in another clone.** History stays in the copy where an update was installed. Elsewhere `init` sees its files as ordinary kit files and replaces them; Git shows the difference.
+- **A held fix.** While an update is active, `init` does not bring a release's fix for the same skill. It says so each time.
 - **Persuasion.** Text that convinces a person to press "yes" works.
 
-`init` and `sync` change protected files on purpose. They act on the person's command; the guard does not stop them.
+`init` and `sync` change protected files on purpose. They act on the person's command; the guard does not stop them. It does not stop `update` and `rollback` either: they reach only files that an agent may already edit, and the adapters made from them.
 
 ## Use it with
 

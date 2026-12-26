@@ -1,4 +1,4 @@
-"""Install, upgrade, adapters, checks and run records, each in a temporary project."""
+"""Install, upgrade, adapters, checks, updates and run records, each in a temporary project."""
 import contextlib
 import io
 import json
@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 import unittest.mock
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -191,6 +192,519 @@ class Doctor(Project):
         policy["commands"].append({"id": "new-rule", "run": ["make deploy"], "action": "ask", "reason": "Deploys."})
         holm.write(self.root / ".agents/policy.json", holm.dump(policy))
         self.assertTrue(any("new-rule has no case" in p for p in self.problems("warning")))
+
+
+class Updates(Project):
+    FIX, NEW = ".agents/skills/fix-bug/SKILL.md", ".agents/skills/new-skill/SKILL.md"
+    OLD, HELPER = ".agents/skills/release/SKILL.md", ".agents/agents/helper.md"
+
+    def setUp(self):
+        super().setUp()
+        self.install()
+
+    def text(self, name):
+        return (self.root / name).read_bytes().decode("utf-8").replace("\r\n", "\n")
+
+    def package(self, texts, name="package", **fields):
+        """A folder with an update. `texts` maps a path to its new text, or to None to remove it."""
+        folder = self.root.parent / name
+        shutil.rmtree(folder, ignore_errors=True)
+        listed = []
+        for path, text in texts.items():
+            if text is not None:
+                holm.write(folder / path, text.encode("utf-8"))
+            listed.append({"path": path, "before": holm.look(self.root / path),
+                           "after": None if text is None else holm.digest(text.encode("utf-8"))})
+        info = {"id": name, "version": "1.0.0", "requires": "0.1.0", "channel": "canary", "kind": "skill-text",
+                "candidate": "test-1", "summary": "A test update.", "files": listed}
+        holm.write(folder / "update.json", holm.dump(dict(info, **fields)))
+        return folder
+
+    def everything(self):
+        """A package that changes, adds and removes both a skill and a subagent."""
+        def skill(name):
+            return f"---\nname: {name}\ndescription: Test.\n---\n\nSteps.\n"
+        return self.package({
+            self.FIX: self.text(self.FIX) + "\nBetter.\n", self.NEW: skill("new-skill"),
+            ".agents/skills/new-skill/references/more.md": "More.\n", self.OLD: None,
+            self.HELPER: skill("helper").replace("Test.", "Test.\naccess: read"), ".agents/agents/explorer.md": None})
+
+    def snapshot(self, state=False):
+        """Exact bytes, modes and links of the whole project. State files are ours, so they count only on request."""
+        found = {}
+        for folder, folders, files in os.walk(self.root):
+            if Path(folder) == self.root / ".agents" and not state and "state" in folders:
+                folders.remove("state")
+            for name in folders + files:
+                path = Path(folder, name)
+                key = path.relative_to(self.root).as_posix()
+                if path.is_symlink():
+                    found[key] = os.readlink(path)
+                else:
+                    found[key] = "folder" if path.is_dir() else (path.read_bytes(), path.stat().st_mode)
+        return found
+
+    def refuse(self, package, message, state=False):
+        before = self.snapshot(state)
+        with self.assertRaisesRegex(ValueError, message):
+            holm.update(self.root, package)
+        self.assertEqual(self.snapshot(state), before)
+
+    def states(self):
+        return [(row[0], row[3]) for row in holm.history(self.root)]
+
+    def check_round_trip(self):
+        for name in (self.FIX, ".claude/agents/reviewer.md"):  # as Git writes them on Windows
+            path = self.root / name
+            path.write_bytes(path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+        os.chmod(self.root / self.OLD, 0o600)
+        before = self.snapshot()
+        self.assertEqual(holm.update(self.root, self.everything())[0], "new")
+        self.assertEqual(self.problems(), [])
+        self.assertIn("Better.", self.text(".claude/skills/fix-bug/SKILL.md"))
+        self.assertTrue((self.root / ".claude/skills/new-skill/references/more.md").is_file())
+        self.assertTrue((self.root / ".codex/agents/helper.toml").is_file())
+        for gone in (".agents/skills/release", ".claude/skills/release", ".claude/agents/explorer.md",
+                     ".codex/agents/explorer.toml"):
+            self.assertFalse(os.path.lexists(self.root / gone), gone)
+        known = self.read(holm.MANIFEST)["files"]
+        self.assertEqual(known[self.FIX], holm.look(self.root / self.FIX))
+        self.assertNotIn(self.OLD, known)
+        self.assertEqual(self.states(), [("package", "installed")])
+        self.assertEqual(holm.rollback(self.root, "package"), "new")
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.states(), [("package", "rolled-back")])
+        self.assertEqual(sorted(p.name for p in (self.root / holm.UPDATES).iterdir()), ["history.json", "lock"])
+
+    def test_install_and_exact_rollback(self):
+        self.check_round_trip()
+
+    def test_install_and_exact_rollback_with_copied_skills(self):
+        with unittest.mock.patch.object(Path, "symlink_to", side_effect=OSError):
+            shutil.rmtree(self.root / ".claude/skills")
+            holm.sync(self.root)
+            self.assertFalse((self.root / ".claude/skills/fix-bug").is_symlink())
+            self.check_round_trip()
+
+    def test_zip(self):
+        folder = self.package({self.FIX: self.text(self.FIX) + "\nBetter.\n"})
+        archive = shutil.make_archive(str(folder), "zip", folder)
+        before = self.snapshot()
+        holm.update(self.root, Path(archive))
+        self.assertIn("Better.", self.text(self.FIX))
+        holm.rollback(self.root, "package")
+        self.assertEqual(self.snapshot(), before)
+
+    def test_same_id_changes_nothing(self):
+        package = self.package({self.FIX: self.text(self.FIX) + "\nBetter.\n"})
+        holm.update(self.root, package)
+        before = self.snapshot(state=True)
+        self.assertEqual(holm.update(self.root, package)[0], "installed")
+        self.assertEqual(holm.update(self.root, self.package({self.NEW: "other"}))[0], "installed")
+        self.assertEqual(self.snapshot(state=True), before)
+        holm.rollback(self.root, "package")
+        before = self.snapshot(state=True)
+        self.assertEqual(holm.update(self.root, package)[0], "rolled-back")
+        self.assertEqual(holm.rollback(self.root, "package"), "rolled-back")
+        self.assertEqual(self.snapshot(state=True), before)
+
+    def test_dry_run_writes_nothing(self):
+        package = self.everything()
+        before = self.snapshot(state=True)
+        state, info, content = holm.update(self.root, package, dry=True)
+        lines = list(holm.describe(self.root, info["files"], content, text=True))
+        self.assertEqual(state, "planned")
+        self.assertIn("remove " + self.OLD, lines)
+        self.assertIn("  +Better.", lines)
+        self.assertEqual(self.snapshot(state=True), before)
+
+    def test_an_error_at_any_write_leaves_no_trace(self):
+        package, original = self.everything(), holm.write
+        before = self.snapshot()
+        for error in (OSError, KeyboardInterrupt):
+            for step in range(1, 100):
+                calls = iter(range(1, 1000))
+
+                def failing(path, data):
+                    if next(calls) == step:
+                        raise error("stop")
+                    original(path, data)
+                with unittest.mock.patch.object(holm, "write", failing):
+                    try:
+                        holm.update(self.root, package)
+                        break
+                    except (ValueError, KeyboardInterrupt):
+                        pass
+                with self.subTest(error=error, step=step):
+                    self.assertEqual(self.snapshot(), before)
+                    self.assertEqual(self.states(), [])
+            self.assertGreater(step, 10)
+            holm.rollback(self.root, "package")
+            self.assertEqual(self.snapshot(), before)
+            shutil.rmtree(self.root / holm.UPDATES)
+
+    def killed_at(self, step, action):
+        """Run an action whose process ends at one write, with no chance to clean up. True if it got there."""
+        script = f"""if True:
+            import os, sys
+            from pathlib import Path
+            sys.path.insert(0, {str(ROOT / ".agents/bin")!r})
+            import holm
+            replace, left = os.replace, [{step}]
+            def dying(source, target):
+                left[0] -= 1
+                if left[0] == 0:
+                    os._exit(9)
+                replace(source, target)
+            os.replace = dying
+            {action}"""
+        code = subprocess.run([sys.executable, "-B", "-c", script], stderr=subprocess.DEVNULL).returncode
+        self.assertIn(code, (0, 9))
+        return code == 9
+
+    def test_a_killed_update_is_undone(self):
+        package = self.everything()
+        before = self.snapshot()
+        event = json.dumps({"tool_name": "Bash", "tool_input": {"command": "cat .env"}}).encode()
+        guard = [sys.executable, "-B", str(self.root / ".agents/bin/guard.py")]
+        install = f"holm.update(Path({str(self.root)!r}), Path({str(package)!r}))"
+        seen = 0
+        for step in range(1, 100):
+            if not self.killed_at(step, install):
+                break
+            with self.subTest(step=step):
+                self.assertIn(b'"deny"', subprocess.run(guard, input=event, capture_output=True).stdout)
+                (self.root / ".agents/state/guard.jsonl").unlink()
+                if holm.read_history(self.root)["pending"]:
+                    seen += 1
+                    self.assertTrue(any("did not finish" in p for p in self.problems()))
+                    self.assertIn("rollback package", holm.brief(self.root))
+                    self.assertEqual(self.states(), [("package", "not finished")])
+                    with self.assertRaisesRegex(ValueError, "did not finish"):
+                        holm.init(self.root, ROOT)
+                    with self.assertRaisesRegex(ValueError, "did not finish"):
+                        holm.update(self.root, package, dry=True)
+                    self.assertEqual(holm.rollback(self.root, "package"), "undone")
+                self.assertEqual(self.snapshot(), before)
+                self.assertEqual(self.states(), [])
+        self.assertGreater(seen, 10)
+        self.assertEqual(self.states(), [("package", "installed")])  # the last, uninterrupted run
+
+    def test_a_killed_rollback_can_be_repeated(self):
+        package = self.everything()
+        before = self.snapshot()
+        undo = f"holm.rollback(Path({str(self.root)!r}), 'package')"
+        for step in range(1, 100):
+            shutil.rmtree(self.root / holm.UPDATES, ignore_errors=True)
+            holm.update(self.root, package)
+            after = self.snapshot()
+            killed = self.killed_at(step, undo)
+            with self.subTest(step=step):
+                if killed:
+                    self.assertTrue(self.states()[0][1].startswith("installed"))
+                    if step % 2 and holm.read_history(self.root)["pending"]:
+                        self.killed_at(3, undo)  # and once more while it recovers
+                    with holm.lock(self.root):
+                        holm.recover(self.root, holm.read_history(self.root))
+                    self.assertEqual(self.snapshot(), after)
+                    self.assertEqual(holm.rollback(self.root, "package"), "new")
+                self.assertEqual(self.snapshot(), before)
+            if not killed:
+                break
+        self.assertGreater(step, 10)
+
+    def test_next_update_recovers_but_spares_a_later_edit(self):
+        package = self.package({self.FIX: self.text(self.FIX) + "\nBetter.\n", self.OLD: None})
+        original = self.text(self.FIX)
+        self.assertTrue(self.killed_at(8, f"holm.update(Path({str(self.root)!r}), Path({str(package)!r}))"))
+        self.assertTrue(holm.read_history(self.root)["pending"])
+        (self.root / self.FIX).write_text("mine", "utf-8")
+        for action in (lambda: holm.update(self.root, package), lambda: holm.rollback(self.root, "package")):
+            with self.assertRaisesRegex(ValueError, "fix-bug/SKILL.md. Move your versions aside"):
+                action()
+            self.assertEqual(self.text(self.FIX), "mine")
+        (self.root / self.FIX).unlink()
+        self.assertEqual(holm.update(self.root, package)[0], "new")
+        holm.rollback(self.root, "package")
+        self.assertEqual(self.text(self.FIX), original)
+
+    def test_a_file_changed_by_the_user_is_not_touched(self):
+        package = self.everything()
+        path = self.root / self.FIX
+        path.write_bytes(path.read_bytes() + b"\nOurs.\n")
+        self.refuse(package, "differ from the version.*fix-bug/SKILL.md")
+        path.write_bytes(path.read_bytes().replace(b"\nOurs.\n", b""))
+        holm.update(self.root, package)
+        for name, message in ((self.FIX, "changed after the update.*fix-bug"), (self.NEW, "changed after.*new-skill"),
+                              (".claude/agents/helper.md", "generated files were edited.*helper.md")):
+            path = self.root / name
+            good = path.read_bytes()
+            path.write_bytes(good + b"\nOurs.\n")
+            before = self.snapshot()
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, message):
+                holm.rollback(self.root, "package")
+            self.assertEqual(self.snapshot(), before)
+            path.write_bytes(good)
+        path = self.root / self.FIX
+        path.write_bytes(path.read_bytes() + b"\nOurs.\n")
+        self.assertEqual(self.states(), [("package", "installed, files changed since")])
+
+    def test_paths_outside_skills_and_subagents_are_refused(self):
+        for channel in ("canary", "stable"):
+            for name in ("../outside.md", "/etc/outside", "C:/outside", "AGENTS.md", ".claude/settings.json",
+                         ".agents/../AGENTS.md", ".agents/skills/../policy.json", ".agents/skills/../../../outside.md",
+                         ".agents/skills/x/..\\..\\policy.json", ".agents/skills//x.md", ".agents/skills/x/a:b",
+                         ".agents/skills/x/.holm-copy", ".agents/skills/x./SKILL.md", ".agents/policy.json",
+                         ".agents/Policy.json", ".agents/bin/guard.py", ".agents/bin/holm.py", ".agents/bin/json.py",
+                         ".agents/hooks.json", ".agents/evals/guard.json", ".agents/manifest.json",
+                         ".agents/state/updates/history.json", ".agents/runs/x.md"):
+                package = self.package({self.FIX: self.text(self.FIX) + "\nBetter.\n"}, channel=channel)
+                info = json.loads((package / "update.json").read_text("utf-8"))
+                info["files"].append({"path": name, "before": None, "after": "0" * 64})
+                (package / "update.json").write_text(json.dumps(info), "utf-8")
+                with self.subTest(name=name, channel=channel):
+                    self.refuse(package, "an update changes only|unsafe path", state=True)
+
+    def test_a_policy_change_is_refused_with_correct_hashes(self):
+        policy = self.read(".agents/policy.json")
+        policy["commands"] = []
+        for channel in ("canary", "stable"):
+            package = self.package({".agents/policy.json": json.dumps(policy)}, channel=channel)
+            self.refuse(package, "never the policy", state=True)
+
+    def test_malformed_packages_are_refused(self):
+        better = {self.FIX: self.text(self.FIX) + "\nBetter.\n"}
+        for fields, message in (({"id": "../x"}, "id is"), ({"id": "Nope"}, "id is"), ({"channel": "beta"}, "channel is"),
+                                ({"requires": "9.0.0"}, "needs Agentholm 9.0.0"), ({"requires": "new"}, "requires is"),
+                                ({"summary": "a\u202eb"}, "summary is"), ({"summary": "a\x1b[2Jb"}, "summary is"),
+                                ({"candidate": None}, "candidate is"), ({"files": []}, "files is"),
+                                ({"files": [{"path": self.FIX, "before": None}]}, "SHA-256"),
+                                ({"files": [{"path": self.FIX, "before": None, "after": None}]}, "not changed")):
+            with self.subTest(fields=fields):
+                self.refuse(self.package(better, **fields), message, state=True)
+        self.refuse(self.package({self.FIX: "a", self.FIX.replace("fix-bug", "Fix-bug"): "b"}), "listed twice", state=True)
+        self.refuse(self.package({self.FIX: "hi\u202eedoc"}), "hidden character", state=True)
+        package = self.package(better)
+        (package / "extra.md").write_text("x")
+        self.refuse(package, "do not match: 'extra.md'", state=True)
+        package = self.package(better)
+        (package / self.FIX).write_text("something else")
+        self.refuse(package, "does not match its hash", state=True)
+        (package / self.FIX).unlink()
+        self.refuse(package, "do not match", state=True)
+        (package / "update.json").unlink()
+        self.refuse(package, "no update.json", state=True)
+        (package / "broken.zip").write_text("x")
+        self.refuse(package / "broken.zip", "readable .zip", state=True)
+        with unittest.mock.patch.object(holm, "PACKAGE_LIMIT", 10):
+            self.refuse(self.package(better), "larger than", state=True)
+
+    def test_archives_with_unsafe_entries_are_refused(self):
+        folder = self.package({self.FIX: self.text(self.FIX) + "\nBetter.\n"})
+        link = zipfile.ZipInfo(".agents/skills/fix-bug/link.md")
+        link.create_system, link.external_attr = 3, 0o120777 << 16
+        for entry, message in ((link, "holds a link"), ("../outside.md", "do not match"), ("/outside.md", "do not match"),
+                               ("extra.md", "do not match"), ("update.json", "repeated")):
+            archive = self.root.parent / "package.zip"
+            with zipfile.ZipFile(archive, "w") as stream, unittest.mock.patch("warnings.warn"):
+                for path in sorted(folder.rglob("*")):
+                    stream.write(path, path.relative_to(folder).as_posix())
+                stream.writestr(entry, "../../../policy.json")
+            with self.subTest(entry=str(entry)):
+                self.refuse(archive, message, state=True)
+        self.assertFalse((self.root.parent / "outside.md").exists())
+
+    def link(self, path, target):
+        try:
+            path.symlink_to(target, target_is_directory=target.is_dir())
+        except OSError:
+            self.skipTest("links are not available")
+
+    def test_links_in_a_package_are_refused(self):
+        secret = self.root.parent / "secret.md"
+        secret.write_text(self.text(self.FIX) + "\nBetter.\n", "utf-8")
+        package = self.package({self.FIX: self.text(self.FIX) + "\nBetter.\n"})
+        (package / self.FIX).unlink()
+        self.link(package / self.FIX, secret)
+        self.refuse(package, "holds a link", state=True)
+        shutil.rmtree(package / ".agents")
+        self.link(package / ".agents", self.root / ".agents")
+        self.refuse(package, "holds a link", state=True)
+
+    def test_links_in_the_project_are_not_followed(self):
+        package = self.package({self.FIX: self.text(self.FIX) + "\nBetter.\n"})
+        outside = self.root.parent / "shared"
+        skill = (self.root / self.FIX).parent
+        shutil.move(str(skill), str(outside))
+        self.link(skill, outside)
+        self.refuse(package, "its folder is a link")
+        skill.unlink()
+        skill.mkdir()
+        self.link(skill / "SKILL.md", outside / "SKILL.md")
+        self.refuse(package, "differ from the version")
+        self.assertNotIn("Better.", (outside / "SKILL.md").read_text("utf-8"))
+
+    def test_an_update_that_doctor_rejects_is_undone(self):
+        for files, message in (({self.FIX: self.text(self.FIX) + "\n[x](none.md)\n"}, "broken link none.md"),
+                               ({self.NEW: "no frontmatter"}, "no frontmatter"),
+                               ({self.HELPER: "---\ndescription: x\n---\n"}, "helper.md needs name")):
+            with self.subTest(message=message):
+                self.refuse(self.package(files), message + "(.|\\n)*Everything was put back")
+        (self.root / "CLAUDE.md").write_text("mine")
+        self.refuse(self.package({self.FIX: self.text(self.FIX) + "\nBetter.\n"}), "fix what doctor reports first")
+
+    def test_order_of_rollbacks(self):
+        before = self.snapshot()
+        holm.update(self.root, self.package({self.FIX: self.text(self.FIX) + "\nOne.\n"}, "first"))
+        holm.update(self.root, self.package({self.OLD: None}, "second"))
+        holm.update(self.root, self.package({".agents/skills/fix-bug/references/more.md": "Three.\n"}, "third"))
+        with self.assertRaisesRegex(ValueError, "roll it back first: third"):
+            holm.rollback(self.root, "first")
+        for ident in ("third", "first", "second"):
+            self.assertEqual(holm.rollback(self.root, ident), "new")
+            self.assertEqual(self.problems(), [])
+        self.assertEqual(self.snapshot(), before)
+
+    def test_rollback_keeps_later_changes_elsewhere(self):
+        holm.update(self.root, self.everything())
+        policy = self.read(".agents/policy.json")
+        policy["commands"].append({"id": "deploy", "run": ["make deploy"], "action": "ask", "reason": "Deploys."})
+        holm.write(self.root / ".agents/policy.json", holm.dump(policy))
+        with self.assertRaisesRegex(ValueError, "run holm.py sync"):
+            holm.rollback(self.root, "package")
+        holm.sync(self.root)
+        holm.rollback(self.root, "package")
+        self.assertIn("Bash(make deploy:*)", self.read(".claude/settings.json")["permissions"]["ask"])
+        self.assertIn("Bash(make deploy:*)", self.read(holm.MANIFEST)["claude"]["ask"])
+        self.assertEqual(self.read(holm.MANIFEST)["files"][self.FIX], holm.look(self.root / self.FIX))
+        self.assertNotIn(self.NEW, self.read(holm.MANIFEST)["files"])
+        self.assertEqual(self.problems(), [])
+
+    def release(self):
+        """A newer kit. It touches everything the test package touches, and one skill that the package does not."""
+        kit = self.root.parent / "kit"
+        for name in (".agents", "templates"):
+            shutil.copytree(ROOT / name, kit / name, ignore=shutil.ignore_patterns("state"))
+        for name in (self.FIX, self.OLD, ".agents/agents/explorer.md", ".agents/skills/plan-change/SKILL.md"):
+            path = kit / name
+            path.write_bytes(path.read_bytes() + b"\nFrom the release.\n")
+        for name in ("fix-bug", "release"):
+            holm.write(kit / f".agents/skills/{name}/references/release.md", b"From the release.\n")
+        holm.write(kit / self.NEW, b"---\nname: new-skill\ndescription: Release.\n---\n\nFrom the release.\n")
+        return kit
+
+    def check_release_during_an_update(self):
+        kit, before = self.release(), self.snapshot()
+
+        def upgrade():
+            with unittest.mock.patch.object(holm, "VERSION", "0.2.0"):
+                result = holm.init(self.root, kit)
+                holm.sync(self.root)
+            return result
+        self.assertEqual(upgrade()["held"], {})
+        released = self.snapshot()
+        shutil.rmtree(self.root)
+        self.install()
+        self.assertEqual(self.snapshot(), before)
+
+        holm.update(self.root, self.everything())
+        updated = self.snapshot()
+        shared = {".agents/skills/plan-change/SKILL.md", ".claude/skills/plan-change/SKILL.md", holm.MANIFEST}
+        for _ in range(2):  # a second run must not forget whose files these are
+            result = upgrade()
+            self.assertEqual(result["held"], {name: ["package"] for name in (
+                self.FIX, ".agents/skills/fix-bug/references/release.md", self.OLD,
+                ".agents/skills/release/references/release.md", ".agents/agents/explorer.md", self.NEW)})
+            self.assertEqual(result["kept"], [])
+            after = self.snapshot()
+            self.assertIn(b"From the release.", after[".agents/skills/plan-change/SKILL.md"][0])
+            self.assertEqual({k for k in {*after, *updated} if after.get(k) != updated.get(k)} - shared, set())
+            self.assertEqual(self.problems(), [])
+            self.assertEqual(self.states(), [("package", "installed")])
+
+        self.assertEqual(holm.rollback(self.root, "package"), "new")
+        after = self.snapshot()
+        self.assertEqual({k for k in {*after, *before} if after.get(k) != before.get(k)} - shared, set())
+        self.assertEqual(self.problems(), [])
+        self.assertEqual(upgrade()["held"], {})  # as the hint says: roll back, then init again
+        after = self.snapshot()
+        self.assertEqual(json.loads(after.pop(holm.MANIFEST)[0]), json.loads(released.pop(holm.MANIFEST)[0]))
+        self.assertEqual(after, released)
+
+    def test_init_leaves_an_active_update_and_its_rollback_exact(self):
+        self.check_release_during_an_update()
+
+    def test_init_leaves_an_active_update_with_copied_skills(self):
+        with unittest.mock.patch.object(Path, "symlink_to", side_effect=OSError):
+            shutil.rmtree(self.root / ".claude/skills")
+            holm.sync(self.root)
+            self.check_release_during_an_update()
+
+    def test_init_names_the_update_and_the_way_out(self):
+        kit, original = self.release(), self.text(self.FIX)
+        holm.update(self.root, self.package({self.FIX: original + "\nOne.\n"}, "first"))
+        holm.update(self.root, self.package({self.FIX: original + "\nTwo.\n"}, "second"))
+        path = self.root / ".agents/skills/plan-change/SKILL.md"
+        path.write_bytes(path.read_bytes() + b"\nOurs.\n")
+
+        def run(script, *arguments):
+            result = subprocess.run([sys.executable, "-B", str(script / ".agents/bin/holm.py"), *arguments],
+                                    capture_output=True, encoding="utf-8")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout
+        before = self.snapshot(state=True)
+        out = run(kit, "init", str(self.root), "--dry-run")
+        self.assertEqual(self.snapshot(state=True), before)
+        for text in (out, run(kit, "init", str(self.root))):
+            self.assertIn(f"kept {self.FIX} because of update second, first\n", text)
+            self.assertIn("did not add .agents/skills/fix-bug/references/release.md because of update second", text)
+            self.assertIn("kept your version of .agents/skills/plan-change/SKILL.md\n", text)
+            self.assertNotIn("kept your version of " + self.FIX, text)
+            self.assertLess(text.index("holm.py rollback second"), text.index("holm.py rollback first"))
+        self.assertIn("Two.", self.text(self.FIX))
+        path = self.root / self.FIX  # an edit on top of the update is the user's, and is reported as such
+        path.write_bytes(path.read_bytes() + b"\nOurs.\n")
+        self.assertIn("kept your version of " + self.FIX, run(kit, "init", str(self.root)))
+        path.write_bytes(path.read_bytes().replace(b"\nOurs.\n", b""))
+        for ident in ("second", "first"):
+            run(self.root, "rollback", ident)
+        self.assertEqual(self.text(self.FIX), original)
+        run(kit, "init", str(self.root))
+        self.assertIn("From the release.", self.text(self.FIX))
+
+    def test_a_damaged_copy_stops_the_rollback(self):
+        holm.update(self.root, self.package({self.FIX: self.text(self.FIX) + "\nBetter.\n"}))
+        before = self.snapshot()
+        (self.root / holm.UPDATES / "package/0").write_text("damaged")
+        with self.assertRaisesRegex(ValueError, "missing or damaged"):
+            holm.rollback(self.root, "package")
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.states(), [("package", "installed")])
+
+    def test_one_update_at_a_time(self):
+        package = self.package({self.FIX: self.text(self.FIX) + "\nBetter.\n"})
+        with holm.lock(self.root):
+            self.refuse(package, "another update is running")
+        self.assertEqual(holm.update(self.root, package)[0], "new")
+
+    def test_command_line(self):
+        package = self.package({self.FIX: self.text(self.FIX) + "\nBetter \x1b[2J.\n"})
+
+        def run(*arguments):
+            result = subprocess.run([sys.executable, "-B", str(self.root / ".agents/bin/holm.py"), *arguments],
+                                    capture_output=True, encoding="utf-8")
+            return result.returncode, result.stdout + result.stderr
+        for arguments, code, text in (
+                (("history",), 0, "No updates"), (("update", str(package), "--dry-run"), 0, "+Better \\x1b[2J."),
+                (("history",), 0, "No updates"), (("update", str(package)), 0, "Installed package 1.0.0 (canary): A test"),
+                (("update", str(package)), 0, "already installed"), (("history",), 0, "package  1.0.0  canary  installed"),
+                (("rollback", "other"), 1, "holm: no update 'other'"), (("rollback", "package"), 0, "rolled back"),
+                (("rollback", "package"), 0, "already rolled back"), (("update", str(package)), 1, "needs a new id"),
+                (("update", "nowhere"), 1, "holm:")):
+            with self.subTest(arguments=arguments):
+                got = run(*arguments)
+                self.assertEqual(got[0], code, got[1])
+                self.assertIn(text, got[1])
 
 
 class Runs(Project):

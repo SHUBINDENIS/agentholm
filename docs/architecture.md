@@ -34,6 +34,45 @@ AGENTS.md ───────────── CLAUDE.md            one impor
 
 **Records need evidence.** `done` requires an outcome and the validation that was run. Unfinished states require a next step. A revision number stops two agents from overwriting each other.
 
+**One write decides.** `update` and `rollback` copy every file they are about to change and write a journal first. A single replacement of `history.json` finishes the change. Before that write, the earlier files can always be put back; after it, only old copies are left to delete.
+
+**Updates cannot loosen limits.** A package names its own channel, and nothing proves it yet. So the channel opens nothing: `policy.json`, all of `.agents/bin/`, hooks and guard cases are closed to every package. They change through `init`, from a release that a person chose.
+
+## Updates
+
+A package is a folder or a `.zip` with `update.json` at its top. The new files lie at the same paths as in the project.
+
+```json
+{
+  "id": "fix-bug-wording",
+  "version": "1.0.0",
+  "requires": "0.1.0",
+  "channel": "canary",
+  "kind": "skill-text",
+  "candidate": "experiment-12",
+  "summary": "Ask for a failing test before the fix.",
+  "files": [
+    {"path": ".agents/skills/fix-bug/SKILL.md", "before": "<sha-256>", "after": "<sha-256>"}
+  ]
+}
+```
+
+| Field | Rule |
+|---|---|
+| `id` | Lowercase letters and digits joined by `.`, `_` or `-`, up to 64 characters |
+| `version`, `requires` | Three numbers. `requires` is the lowest version of the kit |
+| `channel` | `canary` or `stable`. Shown to the person; grants nothing |
+| `kind`, `candidate`, `summary` | One line each: the sort of change, a reference to the evidence, a sentence for a person |
+| `files` | Paths in `.agents/skills/` or `.agents/agents/`. `before` is `null` for a new file, `after` is `null` for a removed one |
+
+A hash is SHA-256 of the content with CRLF read as LF, as in `manifest.json`, so that a Windows checkout matches. A rollback still returns the exact bytes.
+
+- `doctor` must be clean before an update. Otherwise it could not tell what the update broke.
+- An `id` is used once in each copy of a project. Installing it again changes nothing, and after a rollback a new attempt needs a new `id`.
+- Updates to the same skill or subagent are rolled back from the latest to the earliest.
+- `init` leaves a skill or subagent with an active update whole, including files that the update removed or the release adds. Mixing two versions could break the skill and would block the rollback.
+- `.agents/state/updates/` holds the history and the earlier files. If you delete it, the updates stay but can no longer be rolled back.
+
 ## Adding an agent
 
 1. Teach `actions_of` in `guard.py` its event format, and `answer` its reply.
