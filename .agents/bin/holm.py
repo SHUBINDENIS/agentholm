@@ -43,6 +43,8 @@ MANIFEST = ".agents/manifest.json"
 UPDATES = ".agents/state/updates"  # not in Git: history and kept files belong to this copy of the project
 HISTORY = UPDATES + "/history.json"
 PACKAGE_LIMIT = 8 * 1024 * 1024
+# Skill fields that only describe. Any other field may grant something, now or in a later version of an agent.
+PLAIN = ("name", "description", "when_to_use", "argument-hint", "license", "compatibility", "metadata")
 CODEX_LIMIT = 32 * 1024  # Codex stops reading project instructions here by default.
 COPIED = ".holm-copy"  # marks a copied skill where links are not available
 OPEN = ("in-progress", "partial", "blocked", "waiting")
@@ -621,6 +623,56 @@ def check_access(root, files, content):
                              "If you want this, edit the file yourself and run holm.py sync")
 
 
+def skill_powers(name, data):
+    """What a skill does beyond its text: settings outside PLAIN, and commands that run when it loads."""
+    text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff")
+    try:
+        body = frontmatter(text)[1]
+    except ValueError as error:
+        raise ValueError(f"{name}: {error}") from error
+    head = text[:len(text) - len(body)].splitlines()
+    if text.lstrip().startswith("---") and (not head or head[0] != "---" or head[-1] != "---"):
+        raise ValueError(f"{name}: put the frontmatter between two lines of ---")
+    settings, key = [], None
+    for line in head[1:-1]:
+        if not line.strip() or line.startswith("#"):
+            continue
+        if not line.startswith((" ", "\t")):
+            key = line.split(":")[0]
+            settings.append([key])
+        settings[-1].append(line)  # raw lines, because in nested settings the indentation counts
+    # Wider than the documented forms, so that a small difference in reading does not open a way around.
+    commands = re.findall(r"(?<!`)!(`+)(.+?)\1", body, re.S) + re.findall(r"(```)+[ \t]*!(.*?)(?:```|\Z)", body, re.S)
+    return [part for part in settings if part[0] not in PLAIN], {command for _, command in commands}
+
+
+def check_skills(root, files, content):
+    """A package changes the text of a skill, not its powers. It may only drop pre-approved tools and commands."""
+    mains = {name: unit(name) for name in files if re.fullmatch(r"\.agents/skills/.+/skill\.md", name, re.I)}
+    for name in mains:
+        if name not in content:
+            continue
+        settings, commands = skill_powers(name, content[name])
+        was, before = skill_powers(name, (root / name).read_bytes()) if files[name]["before"] else ([], set())
+        if settings not in (was, [part for part in was if part[0] != "allowed-tools"]) or commands - before:
+            raise ValueError(f"{name}: an update cannot add or change commands that run when a skill loads, "
+                             f"or settings other than {', '.join(PLAIN)}")
+    for name in files:
+        if name in mains or not name.startswith(".agents/skills/"):
+            continue
+        around = {path.relative_to(root).as_posix(): path for path in (root / unit(name)).rglob("*")
+                  if path.name.lower() == "skill.md" and path.is_file()}
+        after = {main: path.read_bytes() for main, path in around.items() if main not in files}
+        after.update({main: content[main] for main in mains if main in content and unit(main) == unit(name)})
+        for main, data in after.items():
+            settings, commands = skill_powers(main, data)
+            if commands or any(part[0] in ("allowed-tools", "hooks") for part in settings):
+                raise ValueError(f"{name}: an update cannot change this file, because {main} runs commands "
+                                 "or has pre-approved tools, and they could use it")
+        if after and re.fullmatch(r"\.agents/skills/[^/]+/agents/[^/]+\.ya?ml", name, re.I):
+            raise ValueError(f"{name}: an update cannot change the settings of a skill")
+
+
 def unit(name):
     """The skill folder or subagent that a file belongs to. Updates are undone in these units."""
     return "/".join(name.split("/")[:3])
@@ -792,6 +844,7 @@ def update(root, package, dry=False):
             raise ValueError("nothing was changed, because these files differ from the version the update "
                              "was made for: " + ", ".join(changed))
         check_access(root, files, content)
+        check_skills(root, files, content)
         if dry:
             return "planned", info, content
         with all_or_nothing(root, journal, info, info["id"]) as pending:

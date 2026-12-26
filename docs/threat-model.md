@@ -19,7 +19,7 @@ Codes in the last column refer to the [OWASP Top 10 for Agentic Applications](ht
 | Hidden instructions in skills and rules | `doctor` reports invisible characters | ASI01, ASI06 |
 | An agent loosening its own limits | "ask" for the policy, the guard and agent settings | ASI10 |
 | A harmful or damaged update | `update` accepts only skills and subagents, from disk. It refuses links, `..`, unlisted files, wrong hashes and invisible characters, and shows the text with `--dry-run` | ASI01, ASI04 |
-| An update that loosens the limits | The policy, `.agents/bin/`, hooks and guard cases are closed to every package, whatever channel it names. A package cannot give a subagent `access: run` or rename one that has it | ASI03, ASI10 |
+| An update that loosens the limits | The policy, `.agents/bin/`, hooks and guard cases are closed to every package, whatever channel it names. A package cannot give a subagent `access: run` or rename one that has it. In a skill it cannot add or change settings, commands that run on loading, or scripts that these could use | ASI03, ASI10 |
 | An interrupted or wrong update | Earlier files are kept first. A failed update is undone; `rollback` returns the exact files | ASI02 |
 | A new release silently undoing an update | `init` keeps skills and subagents with an active update, and names the files and the update | ASI02 |
 | "Done" without proof | Run records require validation | ASI09 |
@@ -33,7 +33,8 @@ Codes in the last column refer to the [OWASP Top 10 for Agentic Applications](ht
 - **Unknown secrets.** Patterns know common key formats only.
 - **The author of an update.** Packages are not signed. Hashes show damage, not who made the package. Its text can still mislead an agent, so read it before you install it.
 - **Tampering with kept files.** `rollback` notices a damaged copy. It does not protect `.agents/state/` from a program that rewrites the copy and the history together.
-- **Settings inside a skill.** A skill can carry `allowed-tools`, `hooks` or commands that [Claude Code acts on](standards.md#hooks-and-permissions). `update` does not check them; `--dry-run` shows them.
+- **Scripts in a skill.** An update may add or change a script in a skill without special settings. It is a program like any other: an agent runs it with the rights it already has. The same goes for a script that a hook outside the skill, a build or CI starts.
+- **New settings of agents.** `update` knows the [documented forms](standards.md#hooks-and-permissions) of settings and commands in a skill. If an agent starts to act on plain text in a new way, the check has to learn it.
 - **Updates in another clone.** History stays in the copy where an update was installed. Elsewhere `init` sees its files as ordinary kit files and replaces them; Git shows the difference.
 - **A held fix.** While an update is active, `init` does not bring a release's fix for the same skill. It says so each time.
 - **Persuasion.** Text that convinces a person to press "yes" works.

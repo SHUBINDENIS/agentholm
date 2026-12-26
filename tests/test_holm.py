@@ -522,6 +522,80 @@ class Updates(Project):
         holm.rollback(self.root, "package")  # a person's command, so the earlier access returns
         self.assertEqual(self.snapshot(), before)
 
+    def test_an_update_cannot_add_powers_to_a_skill(self):
+        def skill(extra="", body="", name="fix-bug"):
+            return f"---\nname: {name}\ndescription: Test.\n{extra}---\n\nSteps.\n{body}"
+        hook = "hooks:\n  PreToolUse:\n    - hooks:\n        - type: command\n          command: ./x.sh\n"
+        inner = ".agents/skills/fix-bug/inner/SKILL.md"
+        for number, (title, texts) in enumerate((
+                ("tools", {self.FIX: skill("allowed-tools: Bash\n")}),
+                ("tools as a list", {self.FIX: skill("allowed-tools:\n  - Bash\n")}),
+                ("tools, other letter case", {self.FIX: skill("Allowed-Tools: Bash\n")}),
+                ("tools, old line ends", {self.FIX: skill("allowed-tools: Bash\n").replace("\n", "\r")}),
+                ("hooks", {self.FIX: skill(hook)}),
+                ("a subagent with a shell", {self.FIX: skill("context: fork\nagent: verifier\n")}),
+                ("a setting nobody knows yet", {self.FIX: skill("future-setting: yes\n")}),
+                ("command", {self.FIX: skill(body="!`touch x`\n")}),
+                ("command in a line", {self.FIX: skill(body="Status: !`touch x` now\n")}),
+                ("command block", {self.FIX: skill(body="```!\ntouch x\n```\n")}),
+                ("new skill", {self.NEW: skill("allowed-tools: Bash\n", name="new-skill")}),
+                ("new skill, command", {self.NEW: skill(body="!`touch x`\n", name="new-skill")}),
+                ("skill inside a skill", {inner: skill("allowed-tools: Bash\n", name="inner")}),
+                ("a list without indentation", {self.FIX: skill("allowed-tools:\n- Bash\n")}),
+                ("frontmatter that ends twice", {inner: skill("--- \nallowed-tools: Bash\n", name="inner")}),
+                ("settings file for Codex", {".agents/skills/fix-bug/agents/openai.yaml": "dependencies: {}\n"}))):
+            package = self.package(texts, channel=("canary", "stable")[number % 2])
+            with self.subTest(title=title):
+                self.refuse(package, "SKILL.md: cannot read frontmatter line|an update cannot (add or )?change|"
+                                     "between two lines of ---")
+                with self.assertRaises(ValueError):
+                    holm.update(self.root, package, dry=True)
+
+    def test_an_update_may_change_the_text_of_a_skill(self):
+        text = ("---\nname: fix-bug\ndescription: >\n  Longer\n  text.\nwhen_to_use: Often.\nlicense: MIT\n"
+                "metadata:\n  hooks: only a word\n# a comment\n---\n\nWow! `!` and a!=`b`.\n\n```\n!keep\n```\n")
+        before = self.snapshot()
+        self.assertEqual(holm.update(self.root, self.package({
+            self.FIX: text, ".agents/skills/fix-bug/scripts/check.py": "print()\n"}))[0], "new")
+        holm.rollback(self.root, "package")
+        self.assertEqual(self.snapshot(), before)
+
+    def test_powers_the_project_gave_to_a_skill_stay_as_they_are(self):
+        script = ".agents/skills/fix-bug/scripts/check.sh"
+        tools, hook = "allowed-tools: Bash(sh scripts/check.sh)\n", (
+            "hooks:\n  PreToolUse:\n    - matcher: Bash\n      hooks:\n        - type: command\n"
+            "          command: sh scripts/check.sh\n")
+        text = f"---\nname: fix-bug\ndescription: Test.\n{tools}{hook}---\n\nSteps.\n\n!`git status`\n\n```!\ngit log\ngit diff\n```\n"
+        holm.write(self.root / self.FIX, text.replace("\n", "\r\n").encode("utf-8"))  # as Git writes it on Windows
+        holm.write(self.root / script, b"exit 0\n")
+        inner = ".agents/skills/release/inner"
+        holm.write(self.root / inner / "SKILL.md", b"---\nname: inner\ndescription: x\nallowed-tools: Bash\n---\n")
+        holm.write(self.root / inner / "run.sh", b"exit 0\n")
+        holm.sync(self.root)
+        before = self.snapshot()
+        for title, texts in (
+                ("the script of a skill inside a skill", {inner + "/run.sh": "exit 1\n"}),
+                ("other tools", {self.FIX: text.replace("Bash(sh scripts/check.sh)", "Bash")}),
+                ("other hook", {self.FIX: text.replace("          command: sh", "          command: rm")}),
+                ("hook moved by indentation", {self.FIX: text.replace("      hooks:", "    hooks:")}),
+                ("no hook", {self.FIX: text.replace(hook, "")}),
+                ("other command", {self.FIX: text.replace("git status", "git push")}),
+                ("one more command", {self.FIX: text + "\n!`git push`\n"}),
+                ("the script behind them", {script: "exit 1\n"}),
+                ("the script, with a harmless text", {self.FIX: text + "\nMore.\n", script: "exit 1\n"}),
+                ("no script", {script: None})):
+            with self.subTest(title=title):
+                self.refuse(self.package(texts), "an update cannot (add or )?change")
+        for title, texts in (
+                ("text", {self.FIX: text.replace("Steps.", "Better steps.").replace("Test.", "Better.")}),
+                ("fewer powers", {self.FIX: text.replace(tools, "").replace("!`git status`", "")}),
+                ("no skill", {self.FIX: None, script: None})):
+            with self.subTest(title=title):
+                ident = title.replace(" ", "-")
+                self.assertEqual(holm.update(self.root, self.package(texts, ident))[0], "new")
+                holm.rollback(self.root, ident)
+                self.assertEqual(self.snapshot(), before)
+
     def test_malformed_packages_are_refused(self):
         better = {self.FIX: self.text(self.FIX) + "\nBetter.\n"}
         for fields, message in (({"id": "../x"}, "id is"), ({"id": "Nope"}, "id is"), ({"channel": "beta"}, "channel is"),

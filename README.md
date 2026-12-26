@@ -108,10 +108,10 @@ python3 .agents/bin/holm.py rollback ID                       # returns the exac
 
 - **All or nothing.** If a step fails, every file goes back. If the process is killed, `doctor` says so, and the next `update` or `rollback` puts the files back.
 - **Your edits stay.** If you changed a file, the command stops and names it.
-- **Limits stay.** An update cannot change the policy, the guard, its cases or hooks. It cannot give a subagent `access: run`, which means a shell, but it can take it away.
+- **Limits stay.** An update cannot change the policy, the guard, its cases or hooks. It cannot give a subagent `access: run`, which means a shell, but it can take it away. In a skill it changes only the text: not `allowed-tools`, `hooks` or other settings, not the commands that run when the skill loads, and not the scripts they use.
 - **`init` respects updates.** A new release does not touch a skill or subagent with an active update, so you can still roll it back. To take the release's version, run `rollback ID` and then `init` again.
 
-Packages are not signed yet, and a skill is text that agents follow. Install only packages you trust, and read the `--dry-run` output first. Look for `allowed-tools`, `hooks` and commands inside a skill: `update` does not check them. History and earlier files are kept in `.agents/state/`, outside Git, so only the copy where you installed an update knows about it. In another clone you cannot roll it back, and `init` replaces its files like any others from the kit. The [package format](docs/architecture.md#updates) is described separately.
+Packages are not signed yet, and a skill is text that agents follow. Install only packages you trust, and read the `--dry-run` output first. A text can still ask an agent to do something harmful, and a script in a skill is a program. History and earlier files are kept in `.agents/state/`, outside Git, so only the copy where you installed an update knows about it. In another clone you cannot roll it back, and `init` replaces its files like any others from the kit. The [package format](docs/architecture.md#updates) is described separately.
 
 ## When to use something else
 

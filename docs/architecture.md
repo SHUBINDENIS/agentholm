@@ -38,6 +38,8 @@ AGENTS.md ───────────── CLAUDE.md            one impor
 
 **Updates cannot loosen limits.** A package names its own channel, and nothing proves it yet. So the channel opens nothing: `policy.json`, all of `.agents/bin/`, hooks and guard cases are closed to every package. They change through `init`, from a release that a person chose. `access` in a subagent is a limit too, because `sync` turns `run` into a shell. A package may lower it but not raise it. A new subagent starts with `read`, and one with `run` keeps its name, so that its rights cannot move to another.
 
+Skills follow the same idea with a list of what is open, not of what is closed. A package may change `name`, `description`, `when_to_use`, `argument-hint`, `license`, `compatibility`, `metadata` and the text below them. Any other field stays exactly as it was, because agents add new ones. The package may drop `allowed-tools` and commands that run on loading. If a skill keeps `allowed-tools`, `hooks` or such commands, its other files are closed too, since a changed script is a changed command. The settings file for Codex, `agents/openai.yaml`, is closed.
+
 ## Updates
 
 A package is a folder or a `.zip` with `update.json` at its top. The new files lie at the same paths as in the project.
