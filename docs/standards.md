@@ -20,6 +20,8 @@ Read on 25 December 2026. "Abstract" and "summary" mark sources that were not re
 |---|---|---|
 | Claude Code: a hook answers `ask` or `deny`, and the strictest answer wins | [Hooks reference](https://code.claude.com/docs/en/hooks) (summary) | `answer` in `guard.py` |
 | Claude Code: permission rules are enforced by the program, not the model | [Permissions](https://code.claude.com/docs/en/permissions.md) (summary) | Native rules are generated as a second layer |
+| Claude Code: a skill's `allowed-tools` lets it use tools without a prompt, `hooks` defines hooks, and a command after `!` runs before the model sees the text | [Skills](https://code.claude.com/docs/en/skills) (partly summary, 27 December 2026) | Listed in the threat model as not covered |
+| Claude Code: `tools` and `permissionMode` in a subagent file set its rights | [Subagents](https://code.claude.com/docs/en/sub-agents) (partly summary, 27 December 2026) | `update` cannot raise `access`; `sync` refuses a name with a line break |
 | Codex: project hooks run only after a person trusts them, and trust ends when they change | [Codex: hooks](https://learn.chatgpt.com/docs/hooks) (summary) | An install step |
 | Codex: `prefix_rule` supports `prompt` and `forbidden` | [Codex: rules](https://learn.chatgpt.com/docs/agent-configuration/rules) | `.codex/rules/agentholm.rules` |
 | Antigravity: a crashed hook lets the call through | [Antigravity: hooks](https://antigravity.google/docs/hooks) | The guard always answers |

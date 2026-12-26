@@ -36,7 +36,7 @@ AGENTS.md ───────────── CLAUDE.md            one impor
 
 **One write decides.** `update` and `rollback` copy every file they are about to change and write a journal first. A single replacement of `history.json` finishes the change. Before that write, the earlier files can always be put back; after it, only old copies are left to delete.
 
-**Updates cannot loosen limits.** A package names its own channel, and nothing proves it yet. So the channel opens nothing: `policy.json`, all of `.agents/bin/`, hooks and guard cases are closed to every package. They change through `init`, from a release that a person chose.
+**Updates cannot loosen limits.** A package names its own channel, and nothing proves it yet. So the channel opens nothing: `policy.json`, all of `.agents/bin/`, hooks and guard cases are closed to every package. They change through `init`, from a release that a person chose. `access` in a subagent is a limit too, because `sync` turns `run` into a shell. A package may lower it but not raise it. A new subagent starts with `read`, and one with `run` keeps its name, so that its rights cannot move to another.
 
 ## Updates
 

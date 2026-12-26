@@ -472,6 +472,56 @@ class Updates(Project):
             package = self.package({".agents/policy.json": json.dumps(policy)}, channel=channel)
             self.refuse(package, "never the policy", state=True)
 
+    def subagent(self, name, access):
+        return f"---\nname: {name}\ndescription: Test.\naccess: {access}\n---\n\nSteps.\n"
+
+    def test_an_update_cannot_give_a_subagent_more_access(self):
+        explorer, verifier = ".agents/agents/explorer.md", ".agents/agents/verifier.md"
+        raised = self.text(explorer).replace("access: read", "access: run")
+        self.assertNotEqual(raised, self.text(explorer))
+        for title, texts in (
+                ("raised", {explorer: raised}),
+                ("raised, quoted", {explorer: self.subagent("explorer", '"run"')}),
+                ("raised, on the next line", {explorer: self.subagent("explorer", "\n  run")}),
+                ("raised, second value", {explorer: self.subagent("explorer", "read\naccess: run")}),
+                ("raised, old line ends", {explorer: self.subagent("explorer", "run").replace("\n", "\r")}),
+                ("raised, byte order mark", {explorer: "\ufeff" + self.subagent("explorer", "run")}),
+                ("new", {self.HELPER: self.subagent("helper", "run")}),
+                ("new, among allowed changes", {self.FIX: self.text(self.FIX) + "\nBetter.\n",
+                                                self.HELPER: self.subagent("helper", "run")}),
+                ("new, other letter case", {".agents/agents/helper.MD": self.subagent("helper", "run")}),
+                ("moved to a new file", {verifier: None, self.HELPER: self.subagent("verifier", "run")}),
+                ("another name for one that has it", {explorer: None, verifier: self.subagent("explorer", "run")})):
+            for channel in ("canary", "stable"):
+                package = self.package(texts, channel=channel)
+                with self.subTest(title=title, channel=channel):
+                    self.refuse(package, "cannot give a subagent access: run")
+                    with self.assertRaisesRegex(ValueError, "cannot give a subagent access: run"):
+                        holm.update(self.root, package, dry=True)
+
+    def test_a_subagent_name_cannot_add_settings(self):
+        for line in ("tools: Bash", "permissionMode: bypassPermissions"):
+            for end in ("\\n", "\\r", "\\u2028"):
+                text = self.subagent(f'"explorer{end}{line}"', "read")
+                with self.subTest(line=line, end=end):
+                    self.refuse(self.package({".agents/agents/explorer.md": text}), "name must be one plain line")
+
+    def test_an_update_may_lower_or_keep_access(self):
+        verifier, reviewer = ".agents/agents/verifier.md", ".agents/agents/reviewer.md"
+        before = self.snapshot()
+        self.assertEqual(holm.update(self.root, self.package({
+            verifier: self.text(verifier).replace("access: run", "access: read"),
+            reviewer: self.text(reviewer) + "\nBetter.\n", self.HELPER: self.subagent("helper", "read")}))[0], "new")
+        for name, bash, mode in (("verifier", False, "read-only"), ("reviewer", True, "workspace-write"),
+                                 ("helper", False, "read-only")):
+            with self.subTest(name=name):
+                self.assertEqual("tools: Read, Grep, Glob, Bash\n" in self.text(f".claude/agents/{name}.md"), bash)
+                self.assertIn(f'sandbox_mode = "{mode}"', self.text(f".codex/agents/{name}.toml"))
+        self.assertEqual(self.problems(), [])
+        self.refuse(self.package({verifier: self.subagent("verifier", "run")}, "again"), "cannot give a subagent")
+        holm.rollback(self.root, "package")  # a person's command, so the earlier access returns
+        self.assertEqual(self.snapshot(), before)
+
     def test_malformed_packages_are_refused(self):
         better = {self.FIX: self.text(self.FIX) + "\nBetter.\n"}
         for fields, message in (({"id": "../x"}, "id is"), ({"id": "Nope"}, "id is"), ({"channel": "beta"}, "channel is"),
