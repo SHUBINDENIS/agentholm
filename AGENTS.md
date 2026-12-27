@@ -13,7 +13,7 @@ A `.agents/` folder that makes one repository work with several coding agents. T
 ## Map
 
 - `.agents/bin/guard.py` – the hook. It runs before every tool call, so keep it fast and free of dependencies.
-- `.agents/bin/holm.py` – everything else: install, adapters, checks, run records.
+- `.agents/bin/holm.py` – everything else: install, adapters, checks, updates, run records.
 - `.agents/policy.json` and `.agents/evals/guard.json` – the rules and the cases that prove them.
 - `.agents/skills/`, `.agents/agents/` – the source. `.claude/`, `.codex/` and `.agents/hooks.json` are generated from it.
 - `templates/` – `AGENTS.md` and `CLAUDE.md` for new projects.

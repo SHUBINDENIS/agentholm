@@ -23,7 +23,7 @@ Your existing `AGENTS.md`, `CLAUDE.md`, settings and hooks are kept. Add `--dry-
 2. Run `python3 .agents/bin/holm.py doctor`.
 3. In Codex, open `/hooks` and approve the hook. Codex skips project hooks until you do.
 
-To upgrade, pull and run `init` again. Files you changed are left alone and listed.
+To upgrade, pull and run `init` again. Files you changed are left alone and listed. A skill or subagent with an active [update](#updates-and-rollback) also stays as it is: `init` names each file and the update.
 
 ## What you get
 
@@ -35,7 +35,7 @@ To upgrade, pull and run `init` again. Files you changed are left alone and list
 | `.agents/evals/guard.json` | Cases for every rule: one that must fire, one that must stay silent |
 | `.agents/skills/` | 15 short procedures, loaded only when needed |
 | `.agents/agents/` | Three subagents: explorer, reviewer, verifier |
-| `.agents/bin/holm.py` | Install, generate adapters, check, keep run records |
+| `.agents/bin/holm.py` | Install, generate adapters, check, update and roll back, keep run records |
 
 You edit `.agents/`. `holm.py sync` generates what each agent needs in `.claude/`, `.codex/` and `.agents/hooks.json`.
 
@@ -94,6 +94,25 @@ python3 .agents/bin/holm.py stats             # what the guard stopped
 ```
 
 In CI, run `holm.py doctor`. It fails when adapters are out of date, a skill is malformed, a rule stops working, or an instruction file contains hidden characters.
+
+## Updates and rollback
+
+An update is a folder or a `.zip` that changes a few skills or subagents. You can undo it exactly.
+
+```bash
+python3 .agents/bin/holm.py update path/to/package --dry-run  # shows the changed lines, writes nothing
+python3 .agents/bin/holm.py update path/to/package            # installs, then runs sync and doctor
+python3 .agents/bin/holm.py history                           # what is installed
+python3 .agents/bin/holm.py rollback ID                       # returns the exact earlier files
+```
+
+- **All or nothing.** If a step fails, every file goes back. If the process is killed, `doctor` says so, and the next `update` or `rollback` puts the files back. If something stops the way back, such as a full disk, the message names the files, and `rollback ID` finishes once the cause is gone.
+- **Your edits stay.** If you changed a file, the command stops, names it and says what to do.
+- **Git may take an update back.** After `git restore` or on another branch, `history` says that the update is not in place. It then holds nothing, and `rollback ID` closes it.
+- **Limits stay.** An update cannot change the policy, the guard, its cases or hooks. It cannot give a subagent `access: run`, which means a shell, but it can take it away. In a skill it changes only the text: not `allowed-tools`, `hooks` or other settings, not the commands that run when the skill loads, and not the scripts they use.
+- **`init` respects updates.** A new release does not touch a skill or subagent with an active update, so you can still roll it back. To take the release's version, run `rollback ID` and then `init` again.
+
+Packages are not signed yet, and a skill is text that agents follow. Install only packages you trust, and read the `--dry-run` output first. A text can still ask an agent to do something harmful, and a script in a skill is a program. History and earlier files are kept in `.agents/state/`, outside Git, so only the copy where you installed an update knows about it. In another clone you cannot roll it back, and `init` replaces its files like any others from the kit. A file that your project had changed before the update stays yours there too. The [package format](docs/architecture.md#updates) is described separately.
 
 ## When to use something else
 
