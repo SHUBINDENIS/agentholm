@@ -574,6 +574,9 @@ class Updates(Project):
             return f"---\nname: {name}\ndescription: Test.\n{extra}---\n\nSteps.\n{body}"
         hook = "hooks:\n  PreToolUse:\n    - hooks:\n        - type: command\n          command: ./x.sh\n"
         inner = ".agents/skills/fix-bug/inner/SKILL.md"
+
+        def described(text):
+            return {self.FIX: skill().replace("description: Test.", "description: " + text)}
         for number, (title, texts) in enumerate((
                 ("tools", {self.FIX: skill("allowed-tools: Bash\n")}),
                 ("tools as a list", {self.FIX: skill("allowed-tools:\n  - Bash\n")}),
@@ -585,6 +588,14 @@ class Updates(Project):
                 ("command", {self.FIX: skill(body="!`touch x`\n")}),
                 ("command in a line", {self.FIX: skill(body="Status: !`touch x` now\n")}),
                 ("command block", {self.FIX: skill(body="```!\ntouch x\n```\n")}),
+                ("command block with tildes", {self.FIX: skill(body="~~~!\ntouch x\n~~~\n")}),
+                ("command in the description", described("Status !`touch x` now.")),
+                ("command in a long description", described(">\n  Status\n  !`touch x`")),
+                ("escaped exclamation mark", described('"Status \\x21`touch x`"')),
+                ("escaped backticks", described('"Status !\\u0060touch x\\U00000060"')),
+                ("command over two lines", described('"Status !\\\n  `touch x`"')),
+                ("command in another field", {self.FIX: skill("when_to_use: Now !`touch x`\n")}),
+                ("command in metadata", {self.FIX: skill("metadata:\n  note: a !`touch x`\n")}),
                 ("new skill", {self.NEW: skill("allowed-tools: Bash\n", name="new-skill")}),
                 ("new skill, command", {self.NEW: skill(body="!`touch x`\n", name="new-skill")}),
                 ("skill inside a skill", {inner: skill("allowed-tools: Bash\n", name="inner")}),
@@ -606,6 +617,16 @@ class Updates(Project):
             self.FIX: text, ".agents/skills/fix-bug/scripts/check.py": "print()\n"}))[0], "new")
         holm.rollback(self.root, "package")
         self.assertEqual(self.snapshot(), before)
+
+    def test_a_command_in_the_projects_own_description_stays(self):
+        text = "---\nname: fix-bug\ndescription: Status !`git status` now.\n---\n\nSteps.\n\n~~~!\ngit log\n~~~\n"
+        holm.write(self.root / self.FIX, text.encode("utf-8"))
+        script = ".agents/skills/fix-bug/run.sh"
+        self.refuse(self.package({script: "exit 0\n"}), "an update cannot change this file")
+        for old, new in (("git status", "git push"), ("git log", "git push")):
+            self.refuse(self.package({self.FIX: text.replace(old, new)}), "an update cannot add or change commands")
+        better = text.replace("Steps.", "Better steps.").replace("Status", "The status")
+        self.assertEqual(holm.update(self.root, self.package({self.FIX: better}))[0], "new")
 
     def test_powers_the_project_gave_to_a_skill_stay_as_they_are(self):
         script = ".agents/skills/fix-bug/scripts/check.sh"

@@ -672,9 +672,14 @@ def skill_powers(name, data):
             key = line.split(":")[0]
             settings.append([key])
         settings[-1].append(line)  # raw lines, because in nested settings the indentation counts
-    # Wider than the documented forms, so that a small difference in reading does not open a way around.
-    commands = re.findall(r"(?<!`)!(`+)(.+?)\1", body, re.S) + re.findall(r"(```)+[ \t]*!(.*?)(?:```|\Z)", body, re.S)
-    return [part for part in settings if part[0] not in PLAIN], {command for _, command in commands}
+    # Wider than the documented forms, so that a small difference in reading does not open a way around. The
+    # documentation does not say whether ~~~! or a command in the description runs, so they count too.
+    top = text[:len(text) - len(body)]
+    plain = re.sub(r"\\(?:\n[ \t]*|x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|U000([0-9a-fA-F]{5}))",  # as YAML reads it
+                   lambda match: chr(int(match[match.lastindex], 16)) if match.lastindex else "", top)
+    commands = {command for part in (top, plain, body) for form in (
+        r"(?<!`)!(`+)(.+?)\1", r"(`{3,}|~{3,})[ \t]*!(.*?)(?:```|~~~|\Z)") for _, command in re.findall(form, part, re.S)}
+    return [part for part in settings if part[0] not in PLAIN], commands
 
 
 def check_skills(root, files, content):
