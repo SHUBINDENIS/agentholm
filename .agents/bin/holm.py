@@ -137,6 +137,7 @@ def init(target, source, skills=None, dry=False):
     for entry in active:
         for part in {unit(name) for name in entry["files"]}:
             owners.setdefault(part, []).append(entry["id"])
+    placed = {name: item["after"] for entry in reversed(active) for name, item in entry["files"].items()}
     files, kept, held = {}, [], {}
     for name in kit_files(source):
         parts = name.split("/")
@@ -145,7 +146,7 @@ def init(target, source, skills=None, dry=False):
         data, path = (source / name).read_bytes(), target / name
         if path.exists():
             now = digest(path.read_bytes())
-            if now != digest(data) and now != known.get(name):
+            if now not in (digest(data), known.get(name), placed.get(name)):
                 kept.append(name)
                 if name in known:
                     files[name] = known[name]
@@ -887,7 +888,10 @@ def update(root, package, dry=False):
                 path = root / name
                 if item["after"]:
                     write(path, content[name])
-                    manifest["files"][name] = item["after"]  # init still sees it as untouched by the project
+                    # Only a file that was the kit's stays the kit's. An improved version of the project's own file is
+                    # still the project's, also in a clone that has no history.
+                    if item["before"] in (None, manifest["files"].get(name)):
+                        manifest["files"][name] = item["after"]
                     continue
                 path.unlink()
                 manifest["files"].pop(name, None)

@@ -35,7 +35,7 @@ Codes in the last column refer to the [OWASP Top 10 for Agentic Applications](ht
 - **Tampering with kept files.** `rollback` notices a damaged copy. It does not protect `.agents/state/` from a program that rewrites the copy and the history together.
 - **Scripts in a skill.** An update may add or change a script in a skill without special settings. It is a program like any other: an agent runs it with the rights it already has. The same goes for a script that a hook outside the skill, a build or CI starts.
 - **New settings of agents.** `update` knows the [documented forms](standards.md#hooks-and-permissions) of settings and commands in a skill. If an agent starts to act on plain text in a new way, the check has to learn it.
-- **Updates in another clone.** History stays in the copy where an update was installed. Elsewhere `init` sees its files as ordinary kit files and replaces them; Git shows the difference.
+- **Updates in another clone.** History stays in the copy where an update was installed. Elsewhere `init` sees its files as ordinary kit files and replaces them; Git shows the difference. It keeps and names a file that the project had changed before the update.
 - **A held fix.** While an update is active, `init` does not bring a release's fix for the same skill. It says so each time.
 - **Persuasion.** Text that convinces a person to press "yes" works.
 

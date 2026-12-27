@@ -933,6 +933,36 @@ class Updates(Project):
         self.assertEqual(holm.rollback(self.root, "package"), "new")
         self.assertEqual(self.snapshot(), before)
 
+    def test_an_update_of_a_customized_file_stays_the_users_everywhere(self):
+        kit, never = self.release(), ".agents/skills/plan-change/SKILL.md"
+        for name in (self.FIX, never):
+            path = self.root / name
+            path.write_bytes(path.read_bytes() + b"\nOurs.\n")
+        manifest = self.read(holm.MANIFEST)
+        del manifest["files"][never]  # as when the file was there before the kit
+        holm.write(self.root / holm.MANIFEST, holm.dump(manifest))
+        before = self.snapshot()
+        holm.update(self.root, self.package({name: self.text(name) + "\nBetter.\n" for name in (self.FIX, never)}))
+        updated = {name: self.text(name) for name in (self.FIX, never)}
+        committed = self.commit("committed")
+
+        result = holm.init(self.root, kit)  # in this copy the update is known, so it is named
+        self.assertEqual((result["kept"], result["undo"]), ([], ["package"]))
+        self.assertTrue({self.FIX, never} <= set(result["held"]))
+        self.checkout(committed)
+
+        state = self.root / ".agents/state"
+        shutil.move(str(state), str(self.root.parent / "state"))  # what a clone made by Git looks like
+        for _ in range(2):
+            result = holm.init(self.root, kit)
+            holm.sync(self.root)
+            self.assertEqual(sorted(result["kept"]), sorted([self.FIX, never]))
+            self.assertEqual({name: self.text(name) for name in updated}, updated)
+        self.checkout(committed)
+        shutil.move(str(self.root.parent / "state"), str(state))
+        holm.rollback(self.root, "package")
+        self.assertEqual(self.snapshot(), before)
+
     def test_a_damaged_copy_stops_the_rollback(self):
         holm.update(self.root, self.package({self.FIX: self.text(self.FIX) + "\nBetter.\n"}))
         before = self.snapshot()
