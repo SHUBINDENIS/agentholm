@@ -381,8 +381,9 @@ class Updates(Project):
             self.assertEqual(self.snapshot(), before)
             shutil.rmtree(self.root / holm.UPDATES)
 
-    def killed_at(self, step, action):
-        """Run an action whose process ends at one write, with no chance to clean up. True if it got there."""
+    def killed_at(self, step, action, events=("os.replace",)):
+        """Run an action whose process ends at one write, with no chance to clean up. True if it got there.
+        With names of audit events, it ends before one of these instead."""
         script = f"""if True:
             import os, sys
             from pathlib import Path
@@ -394,7 +395,15 @@ class Updates(Project):
                 if left[0] == 0:
                     os._exit(9)
                 replace(source, target)
-            os.replace = dying
+            if {events!r} == ("os.replace",):
+                os.replace = dying
+            else:
+                def hook(event, arguments):
+                    if event in {events!r}:
+                        left[0] -= 1
+                        if left[0] == 0:
+                            os._exit(9)
+                sys.addaudithook(hook)
             {action}"""
         code = subprocess.run([sys.executable, "-B", "-c", script], stderr=subprocess.DEVNULL).returncode
         self.assertIn(code, (0, 9))
@@ -458,7 +467,7 @@ class Updates(Project):
         self.assertTrue(holm.read_history(self.root)["pending"])
         (self.root / self.FIX).write_text("mine", "utf-8")
         for action in (lambda: holm.update(self.root, package), lambda: holm.rollback(self.root, "package")):
-            with self.assertRaisesRegex(ValueError, "fix-bug/SKILL.md. Move your versions aside"):
+            with self.assertRaisesRegex(ValueError, "fix-bug/SKILL.md. Move your version"):
                 action()
             self.assertEqual(self.text(self.FIX), "mine")
         (self.root / self.FIX).unlink()
@@ -1034,6 +1043,87 @@ class Updates(Project):
         self.checkout(main)
         self.assertEqual(holm.rollback(self.root, "package"), "undone")
         self.assertEqual(self.snapshot(), before)
+
+    def cut_short(self, step):
+        """An update of a subagent whose process was killed at one write. Returns the state before it."""
+        reviewer = ".agents/agents/reviewer.md"
+        before, package = self.snapshot(), self.package({reviewer: self.text(reviewer) + "\nBetter.\n"})
+        self.assertTrue(self.killed_at(step, f"holm.update(Path({str(self.root)!r}), Path({str(package)!r}))"))
+        self.assertTrue(holm.read_history(self.root)["pending"])
+        self.assertNotEqual(self.snapshot(), before)
+        return before
+
+    def test_sync_waits_for_an_unfinished_update(self):
+        before = self.cut_short(6)  # the source is new, the generated files are not written down yet
+        self.assertFalse([p for p in self.problems() if "run holm.py sync" in p], self.problems())
+        halfway = self.snapshot()
+        result = subprocess.run([sys.executable, "-B", str(self.root / ".agents/bin/holm.py"), "sync"],
+                                capture_output=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("run python3 .agents/bin/holm.py rollback package", result.stderr)
+        self.assertEqual(self.snapshot(), halfway)
+        self.assertEqual(holm.rollback(self.root, "package"), "undone")
+        self.assertEqual(self.snapshot(), before)
+
+    def test_an_edit_after_the_interruption_is_not_lost(self):
+        before = self.cut_short(10)  # one of the two generated files is new already
+        for name in (".claude/agents/reviewer.md", ".codex/agents/reviewer.toml"):
+            path = self.root / name
+            good = path.read_bytes()
+            path.write_bytes(good + b"\nOurs.\n")
+            edited = self.snapshot()
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ValueError, f"changed after that: {name}. Move your version"):
+                    holm.rollback(self.root, "package")
+                self.assertEqual(self.snapshot(), edited)
+            path.write_bytes(good)
+        other = self.root / ".claude/agents/explorer.md"  # not a file of this update
+        other.write_bytes(other.read_bytes() + b"\nOurs.\n")
+        (self.root / ".claude/agents/reviewer.md").unlink()  # moved aside, as the message says
+        self.assertEqual(holm.rollback(self.root, "package"), "undone")
+        self.assertIn("Ours.", other.read_text("utf-8"))
+        after = self.snapshot()
+        self.assertEqual([name for name in {*before, *after} if before.get(name) != after.get(name)],
+                         [".claude/agents/explorer.md"])
+
+    def test_a_manifest_changed_after_the_interruption_keeps_its_lines(self):
+        before = self.cut_short(10)
+        manifest = self.read(holm.MANIFEST)
+        manifest["files"][".agents/skills/theirs/SKILL.md"] = "0" * 64  # as after a pull
+        holm.write(self.root / holm.MANIFEST, holm.dump(manifest))
+        self.assertEqual(holm.rollback(self.root, "package"), "undone")
+        self.assertIn(".agents/skills/theirs/SKILL.md", self.read(holm.MANIFEST)["files"])
+        manifest = self.read(holm.MANIFEST)
+        del manifest["files"][".agents/skills/theirs/SKILL.md"]
+        holm.write(self.root / holm.MANIFEST, holm.dump(manifest))
+        self.assertEqual(self.snapshot(), before)
+
+    def test_a_killed_update_is_undone_where_skills_are_copies(self):
+        no_links = "Path.symlink_to = lambda *a, **k: (_ for _ in ()).throw(OSError())"
+        with unittest.mock.patch.object(Path, "symlink_to", side_effect=OSError):
+            shutil.rmtree(self.root / ".claude/skills")
+            holm.sync(self.root)
+            before, package, seen = self.snapshot(), self.everything(), 0
+            install = f"{no_links}; holm.update(Path({str(self.root)!r}), Path({str(package)!r}))"
+            for step in range(8, 200):
+                if not self.killed_at(step, install, ("os.rename", "os.remove", "os.rmdir")):
+                    break
+                if holm.read_history(self.root)["pending"]:
+                    seen += 1
+                    self.assertEqual(holm.rollback(self.root, "package"), "undone")
+                with self.subTest(step=step):
+                    self.assertEqual(self.snapshot(), before)
+            self.assertGreater(seen, 10)
+
+    def test_a_skill_is_copied_in_one_step(self):
+        with unittest.mock.patch.object(Path, "symlink_to", side_effect=OSError):
+            shutil.rmtree(self.root / ".claude/skills")
+            with unittest.mock.patch.object(os, "replace", side_effect=OSError("stop")):
+                with self.assertRaisesRegex(OSError, "stop"):
+                    holm.sync(self.root)
+            self.assertEqual(list((self.root / ".claude/skills").iterdir()), [])
+            holm.sync(self.root)
+        self.assertEqual(self.problems(), [])
 
     def test_a_damaged_copy_stops_the_rollback(self):
         holm.update(self.root, self.package({self.FIX: self.text(self.FIX) + "\nBetter.\n"}))

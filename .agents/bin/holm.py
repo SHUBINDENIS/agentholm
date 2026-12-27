@@ -40,7 +40,8 @@ VERSION = "0.1.0"
 KIT = (".agents/bin/guard.py", ".agents/bin/holm.py", ".agents/policy.json", ".agents/evals/guard.json")
 KIT_DIRS = (".agents/skills", ".agents/agents")
 MANIFEST = ".agents/manifest.json"
-UPDATES = ".agents/state/updates"  # not in Git: history and kept files belong to this copy of the project
+STATE = ".agents/state"  # not in Git
+UPDATES = STATE + "/updates"  # history and kept files belong to this copy of the project
 HISTORY = UPDATES + "/history.json"
 PACKAGE_LIMIT = 8 * 1024 * 1024
 # Skill fields that only describe. Any other field may grant something, now or in a later version of an agent.
@@ -350,7 +351,7 @@ def sync(root):
     for name in stale:
         path, value = root / name, wanted.get(name)
         if value is None:
-            remove(path)
+            clear(root, path)
         elif isinstance(value, bytes):
             write(path, value)
         elif path.is_dir() and not path.is_symlink() and not (path / COPIED).exists():
@@ -358,17 +359,38 @@ def sync(root):
             continue
         else:
             path.parent.mkdir(parents=True, exist_ok=True)
-            remove(path)  # an old link, our copy, or the text file Git leaves on Windows
+            clear(root, path)  # an old link, our copy, or the text file Git leaves on Windows
             try:
                 path.symlink_to(Path(value), target_is_directory=True)  # Path: Windows needs backslashes
                 if not path.is_dir():
                     path.unlink()
                     raise OSError("the link does not open")
             except OSError:  # Windows without the right to create links
-                shutil.copytree((path.parent / value).resolve(), path)
-                (path / COPIED).touch()
+                place_folder(root, (path.parent / value).resolve(), path, mark=True)
         changed.append(name)
     return changed, blocked
+
+
+def clear(root, path):
+    """Remove what stands at a path. A folder leaves in one step, so that a crash never leaves half of it."""
+    if path.is_dir() and not path.is_symlink():
+        leaving = root / STATE / f".holm-{uuid.uuid4().hex}"
+        leaving.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(path, leaving)
+        path = leaving
+    remove(path)
+
+
+def place_folder(root, source, path, mark=False):
+    """Copy a folder in one step, so that a crash never leaves half of it."""
+    ready = root / STATE / f".holm-{uuid.uuid4().hex}"
+    try:
+        shutil.copytree(source, ready)
+        if mark:
+            (ready / COPIED).touch()
+        os.replace(ready, path)
+    finally:
+        remove(ready)
 
 
 # -------------------------------------------------------------------- doctor
@@ -498,7 +520,7 @@ def doctor(root):
             if rule["id"] not in fired:
                 yield "warning", ".agents/policy.json", f"rule {rule['id']} has no case that fires it"
     for name in drift(root):
-        yield "error", name, "out of date; run holm.py sync"
+        yield "error", name, "out of date" + ("" if unfinished(root) else "; run holm.py sync")
     for run in runs(root):
         try:
             age = datetime.now().astimezone() - datetime.fromisoformat(run["updated"])
@@ -749,19 +771,33 @@ def lock(root):
 def sweep(root, updates):
     """Drop copies that no installed update needs. Call it only when nothing is pending."""
     used = {entry["backup"] for entry in updates if entry["state"] == "installed"}
-    for path in (root / UPDATES).iterdir():
-        if path.is_dir() and path.name not in used:
+    for path in [*(root / UPDATES).iterdir(), *(root / STATE).glob(".holm-*")]:
+        if path.is_dir() and path.name not in used | {"updates"}:
             remove(path)
 
 
-def keep(root, journal, names):
-    """Copy what stands at each path and write that down, before anything there changes."""
+def generated(root):
+    """What sync is about to put at each path that is out of date, as `look` will see it."""
+    wanted, result = adapters(root)[0], {}
+    for name in drift(root):
+        value = wanted.get(name)
+        if isinstance(value, str):  # a link, or a copy where links are not available
+            result[name] = [f"link to {Path(value)}", look(((root / name).parent / value).resolve())]
+        else:
+            result[name] = [value and digest(value)]
+    return result
+
+
+def keep(root, journal, coming):
+    """Before anything changes: copy what stands at each path, and write down that and what will stand there.
+    After a crash, anything else at these paths is someone's later work."""
     entry = journal["pending"]
-    for name in names:
+    for name, states in coming.items():
         if name in entry["saved"]:
+            entry["saved"][name]["next"] += states
             continue
         path = inside(root, name)
-        item = {"was": look(path)}
+        item = {"was": look(path), "next": states}
         if path.is_symlink():
             item["link"] = os.readlink(path)
         elif path.exists():
@@ -811,13 +847,14 @@ def put_back(root, entry, names):
                 continue
             if copy and copy.is_file():
                 if path.is_symlink() or path.is_dir():
-                    remove(path)
+                    clear(root, path)
                 write(path, copy.read_bytes())
                 shutil.copymode(copy, path)
                 continue
-            remove(path)
+            clear(root, path)
             if copy:
-                shutil.copytree(copy, path)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                place_folder(root, copy, path)
             elif "link" in item:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.symlink_to(Path(item["link"]), target_is_directory=True)
@@ -832,18 +869,38 @@ def put_back(root, entry, names):
         raise ValueError("these files could not be put back: " + ", ".join(failed))
 
 
+def kept_manifest(root, entry):
+    """The file list of the manifest from before an update."""
+    copy = entry["saved"][MANIFEST].get("copy")
+    return (load(root / UPDATES / entry["backup"] / copy, {}) if copy else {}).get("files", {})
+
+
+def return_lines(manifest, old, names, order):
+    """The manifest with the earlier lines of these files and everyone else's lines as they are."""
+    known = {name: value for name, value in manifest["files"].items() if name not in names}
+    known.update({name: old[name] for name in names if name in old})
+    return dict(manifest, files={name: known[name] for name in dict.fromkeys([*order, *known]) if name in known})
+
+
 def recover(root, journal):
     """Undo a change that did not finish. Returns the id of its update, or None."""
     entry = journal["pending"]
     if not entry:
         return None
-    changed = [name for name, item in entry["files"].items()
-               if look(inside(root, name)) not in (None, item["before"], item["after"])]
+    saved = entry["saved"]
+    changed = [name for name, item in saved.items()
+               if look(inside(root, name)) not in (None, item["was"], *item["next"])]
+    mixed = MANIFEST in changed  # it has lines of many files, so it takes back only the lines of this update
+    if mixed:
+        changed.remove(MANIFEST)
     if changed:
         raise ValueError(f"{entry['id']} did not finish, and these files were changed after that: "
-                         f"{', '.join(changed)}. Move your versions aside and run this again")
+                         f"{', '.join(changed)}. Move your version of each file aside and run this again")
     try:
-        put_back(root, entry, entry["saved"])
+        put_back(root, entry, [name for name in saved if name != MANIFEST or not mixed])
+        if mixed:
+            old = kept_manifest(root, entry)
+            write(root / MANIFEST, dump(return_lines(load(root / MANIFEST), old, entry["files"], old)))
         if read_history(root)["pending"]:  # otherwise it failed before anything was written down or changed
             commit(root, journal["updates"])
     except (OSError, ValueError) as error:
@@ -910,26 +967,32 @@ def update(root, package, dry=False):
         if dry:
             return "planned", info, content
         with all_or_nothing(root, journal, info, info["id"]) as pending:
-            keep(root, journal, [*files, MANIFEST])
             manifest = load(root / MANIFEST) or {"version": VERSION, "files": {}}
+            manifest["claude"] = adapters(root)[1]  # as sync leaves it, so that this is the only change
+            for name, item in files.items():
+                if not item["after"]:
+                    manifest["files"].pop(name, None)
+                # Only a file that was the kit's stays the kit's. An improved version of the project's own file is
+                # still the project's, also in a clone that has no history.
+                elif item["before"] in (None, manifest["files"].get(name)):
+                    manifest["files"][name] = item["after"]
+            keep(root, journal, {**{name: [item["after"]] for name, item in files.items()},
+                                 MANIFEST: [digest(dump(manifest))]})
             for name, item in files.items():
                 path = root / name
                 if item["after"]:
                     write(path, content[name])
-                    # Only a file that was the kit's stays the kit's. An improved version of the project's own file is
-                    # still the project's, also in a clone that has no history.
-                    if item["before"] in (None, manifest["files"].get(name)):
-                        manifest["files"][name] = item["after"]
                     continue
                 path.unlink()
-                manifest["files"].pop(name, None)
                 for folder in path.parents:
                     if folder.relative_to(root).as_posix() in KIT_DIRS or any(folder.iterdir()):
                         break
                     folder.rmdir()
             write(root / MANIFEST, dump(manifest))
-            keep(root, journal, drift(root))
-            sync(root)
+            keep(root, journal, generated(root))
+            blocked = sync(root)[1]
+            if blocked:
+                raise ValueError("a different skill already lives at " + ", ".join(blocked))
             problems = broken(root) + [f"{name}: not written correctly" for name, item in files.items()
                                        if look(root / name) != item["after"]]
             if problems:
@@ -962,7 +1025,7 @@ def rollback(root, ident):
             raise ValueError("a later update changed the same skill or subagent; roll it back first: " + later[-1])
         files, saved, store = entry["files"], entry["saved"], f"{UPDATES}/{entry['backup']}"
         seen = {name: look(inside(root, name)) for name in files}
-        old = (load(root / store / saved[MANIFEST].get("copy", "none")) or {}).get("files", {})
+        old = kept_manifest(root, entry)
         gone = places[ident] == "gone"  # nothing to return, only the history to close
 
         def copies(names):
@@ -985,19 +1048,18 @@ def rollback(root, ident):
             raise ValueError("nothing was rolled back, because generated files were edited or are out of date: "
                              f"{', '.join(stale)}. Save your edits, run holm.py sync and try again")
         with all_or_nothing(root, journal, entry, ident + "+rollback"):
-            keep(root, journal, saved)
-            exact = [name for name in saved if name not in files and look(root / name) == saved[name]["now"]]
-            put_back(root, entry, exact + [name for name in files if not gone])
-            if MANIFEST not in exact:  # changed since by init, sync or Git, so return only the lines of this update
-                manifest = load(root / MANIFEST) or {"version": VERSION, "files": {}}
-                known = {name: value for name, value in manifest["files"].items()
-                         if name not in files or (gone and value != files[name]["after"])}
-                known.update({name: old[name] for name in files if name in old and name not in known})
-                # The order of the version that stays or returns, so that the bytes match too.
-                order = dict.fromkeys([*(manifest["files"] if gone else old), *known])
-                manifest["files"] = {name: known[name] for name in order if name in known}
-                write(root / MANIFEST, dump(manifest))
-            keep(root, journal, drift(root))
+            ours = [name for name in saved if name not in files and look(root / name) == saved[name]["now"]]
+            # Where the manifest was changed since by init, sync or Git, only the lines of this update go back.
+            # They follow the order of the version that stays or returns, so that the bytes match too.
+            manifest = load(root / MANIFEST) or {"version": VERSION, "files": {}}
+            lines = [name for name in files if not gone or manifest["files"].get(name) == files[name]["after"]]
+            manifest = dump(return_lines(manifest, old, lines, manifest["files"] if gone else old))
+            keep(root, journal, {**{name: [item["was"]] for name, item in saved.items()},
+                                 MANIFEST: [saved[MANIFEST]["was"], digest(manifest)]})
+            put_back(root, entry, ours + [name for name in files if not gone])
+            if MANIFEST not in ours:
+                write(root / MANIFEST, manifest)
+            keep(root, journal, generated(root))
             sync(root)
             done = {key: value for key, value in entry.items() if key not in ("backup", "saved", "folders")}
             done.update(state="rolled-back", rolled_back=now())
@@ -1190,6 +1252,8 @@ def main(argv=None):
             stale = drift(root)
             print("\n".join(stale) or "Adapters are up to date")
             return int(bool(stale))
+        if unfinished(root):  # the sources are half new, and rollback returns the generated files itself
+            raise ValueError(unfinished(root))
         changed, blocked = sync(root)
         print("\n".join("updated " + name for name in changed) or "Adapters are up to date")
         for name in blocked:
