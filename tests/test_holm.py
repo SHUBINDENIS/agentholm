@@ -1125,6 +1125,34 @@ class Updates(Project):
             holm.sync(self.root)
         self.assertEqual(self.problems(), [])
 
+    def test_no_command_undoes_another_update_silently(self):
+        def run(*arguments):
+            result = subprocess.run([sys.executable, "-B", str(self.root / ".agents/bin/holm.py"), *arguments],
+                                    capture_output=True, encoding="utf-8")
+            return result.returncode, result.stdout + result.stderr
+        holm.update(self.root, self.package({self.FIX: self.text(self.FIX) + "\nBetter.\n"}, "installed"))
+        before = self.cut_short(6)
+        halfway = self.snapshot()
+        for ident in ("installed", "no-such-update"):
+            with self.subTest(ident=ident):
+                code, text = run("rollback", ident)
+                self.assertEqual(code, 1)
+                self.assertIn("nothing was rolled back", text)
+                self.assertIn("run python3 .agents/bin/holm.py rollback package", text)
+                self.assertEqual(self.snapshot(), halfway)
+                self.assertTrue(holm.read_history(self.root)["pending"])
+        # update clears the way by itself, and says so even if it then stops
+        wrong = self.package({self.OLD: "x"}, "wrong")
+        path = self.root / self.OLD
+        path.write_bytes(path.read_bytes() + b"\nOurs.\n")
+        code, text = run("update", str(wrong))
+        self.assertEqual(code, 1)
+        self.assertIn("update package had not finished, so it was undone first", text)
+        self.assertIn("differ from the version", text)
+        path.write_bytes(path.read_bytes().replace(b"\nOurs.\n", b""))
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(run("rollback", "installed")[0], 0)
+
     def test_a_damaged_copy_stops_the_rollback(self):
         holm.update(self.root, self.package({self.FIX: self.text(self.FIX) + "\nBetter.\n"}))
         before = self.snapshot()

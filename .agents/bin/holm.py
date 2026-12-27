@@ -1010,6 +1010,8 @@ def rollback(root, ident):
     """Return the exact files from before an update. Returns what happened."""
     with lock(root):
         journal = read_history(root)
+        if journal["pending"] and journal["pending"]["id"] != ident:
+            raise ValueError(f"nothing was rolled back, because another {unfinished(root)} first")
         undone, updates = recover(root, journal), journal["updates"]
         entry = next((e for e in updates if e["id"] == ident), None)
         if not entry:
@@ -1271,9 +1273,11 @@ def main(argv=None):
         return int(any(level == "error" for level, _, _ in found))
     elif args.action == "update":
         earlier = read_history(root)["pending"]
-        state, info, content = update(root, args.package.expanduser(), args.dry_run)
-        if earlier:
-            print(f"update {earlier['id']} had not finished, so it was undone first")
+        try:
+            state, info, content = update(root, args.package.expanduser(), args.dry_run)
+        finally:
+            if earlier and read_history(root)["pending"] != earlier:
+                print(f"update {earlier['id']} had not finished, so it was undone first")
         name =f"{info['id']} {info['version']}"
         if state == "rolled-back":
             raise ValueError(f"{name} was rolled back here. A new attempt needs a new id")
