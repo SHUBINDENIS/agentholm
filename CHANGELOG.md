@@ -8,5 +8,5 @@ First version: guard with policy and paired cases, adapters for Claude Code, Cod
 - `init` keeps a skill or subagent that has an active update, names the files and the update, and says how to take the release's version.
 - `update` refuses a package that gives a subagent `access: run`, or renames one that has it. `sync` refuses a subagent name with a line break, which could add settings to the generated file.
 - `update` refuses a package that adds or changes settings of a skill, such as `allowed-tools` and `hooks`, commands that run when it loads, or scripts that these could use.
-- `sync` removes the generated files of a subagent that no longer exists, and `doctor` reports them.
+- `doctor` reports the generated files of a subagent that no longer exists. `sync` names them and leaves the decision to you, because they may hold your edits.
 - A rule that a release drops from `policy.json` now also leaves `permissions` in `.claude/settings.json` after `init` and `sync`. Rules that the project wrote itself stay, even if the kit had the same one. Check two things by hand in a project installed before this fix. A rule dropped by an earlier upgrade may still be there: `sync` cannot tell it from yours and keeps it, so delete it if you do not want it. And if your own rule matched a kit rule, it counts as the kit's: add it again if a release drops it.
