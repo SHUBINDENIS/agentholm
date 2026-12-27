@@ -780,36 +780,56 @@ def keep(root, journal, names):
     write(root / HISTORY, dump(journal))
 
 
+def exact(path):
+    """Everything about a path that has to return: the bytes, the mode, the target of a link."""
+    if path.is_symlink():
+        return "link", os.readlink(path)
+    if path.is_dir():
+        return "folder", {p.relative_to(path).as_posix(): exact(p) for p in path.rglob("*") if not p.is_dir()}
+    return (path.read_bytes(), stat.S_IMODE(path.stat().st_mode)) if path.exists() else None
+
+
 def put_back(root, entry, names):
     """Return paths to their kept state, byte for byte. Safe to repeat after a crash."""
-    store = root / UPDATES / entry["backup"]
-    damaged = [name for name in names if "copy" in entry["saved"][name]
-               and look(store / entry["saved"][name]["copy"]) != entry["saved"][name]["was"]]
+    saved, store = entry["saved"], root / UPDATES / entry["backup"]
+    lost = [name for name in names if "copy" in saved[name] and look(store / saved[name]["copy"]) != saved[name]["was"]]
+    damaged = [name for name in lost if look(inside(root, name)) != saved[name]["was"]]
     if damaged:
-        raise ValueError("the kept copy is missing or damaged: " + ", ".join(damaged))
-    for name in names:
-        item, path = entry["saved"][name], inside(root, name)
-        for stray in list(path.parent.glob(".holm-*")):  # left by a write that was cut short
-            if stray.name != COPIED:
-                remove(stray)
+        raise ValueError(f"the kept copy is missing or damaged: {', '.join(damaged)}. "
+                         "Bring the earlier version back another way, for example with Git")
+    failed = []
+    # What only has to go comes first, because it frees space. A path that is right already is left alone:
+    # its folder may be closed for writing, which could be why the update failed.
+    for name in sorted(set(names) - set(lost), key=lambda name: (saved[name]["was"] is not None, name)):
+        item, path = saved[name], inside(root, name)
         copy = store / item["copy"] if "copy" in item else None
-        if copy and copy.is_file():
-            if path.is_symlink() or path.is_dir():
-                remove(path)
-            write(path, copy.read_bytes())
-            shutil.copymode(copy, path)
-            continue
-        remove(path)
-        if copy:
-            shutil.copytree(copy, path)
-        elif "link" in item:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.symlink_to(Path(item["link"]), target_is_directory=True)
+        try:
+            for stray in list(path.parent.glob(".holm-*")):  # left by a write that was cut short
+                if stray.name != COPIED:
+                    remove(stray)
+            if exact(path) == (exact(copy) if copy else ("link", item["link"]) if "link" in item else None):
+                continue
+            if copy and copy.is_file():
+                if path.is_symlink() or path.is_dir():
+                    remove(path)
+                write(path, copy.read_bytes())
+                shutil.copymode(copy, path)
+                continue
+            remove(path)
+            if copy:
+                shutil.copytree(copy, path)
+            elif "link" in item:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.symlink_to(Path(item["link"]), target_is_directory=True)
+        except OSError as error:
+            failed.append(f"{name} ({error.strerror or error})")
     for name in sorted(set(entry["folders"]), reverse=True):  # inner folders first
         try:
             (root / name).rmdir()
         except OSError:
             pass  # already gone, or someone keeps files there
+    if failed:
+        raise ValueError("these files could not be put back: " + ", ".join(failed))
 
 
 def recover(root, journal):
@@ -822,9 +842,14 @@ def recover(root, journal):
     if changed:
         raise ValueError(f"{entry['id']} did not finish, and these files were changed after that: "
                          f"{', '.join(changed)}. Move your versions aside and run this again")
-    put_back(root, entry, entry["saved"])
+    try:
+        put_back(root, entry, entry["saved"])
+        if read_history(root)["pending"]:  # otherwise it failed before anything was written down or changed
+            commit(root, journal["updates"])
+    except (OSError, ValueError) as error:
+        raise ValueError(f"{error}\nUpdate {entry['id']} is not finished. Remove the cause, such as a full disk or a "
+                         f"closed folder, then run python3 .agents/bin/holm.py rollback {entry['id']}") from error
     journal["pending"] = None
-    write(root / HISTORY, dump(journal))
     sweep(root, journal["updates"])
     return entry["id"]
 
@@ -838,7 +863,10 @@ def all_or_nothing(root, journal, info, backup):
     try:
         yield journal["pending"]
     except BaseException as error:
-        recover(root, journal)
+        try:
+            recover(root, journal)
+        except ValueError as problem:
+            raise ValueError(f"{error}\n{problem}") from error
         if isinstance(error, Exception):
             raise ValueError(f"{error}\nEverything was put back.") from error
         raise

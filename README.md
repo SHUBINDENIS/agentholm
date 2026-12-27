@@ -106,7 +106,7 @@ python3 .agents/bin/holm.py history                           # what is installe
 python3 .agents/bin/holm.py rollback ID                       # returns the exact earlier files
 ```
 
-- **All or nothing.** If a step fails, every file goes back. If the process is killed, `doctor` says so, and the next `update` or `rollback` puts the files back.
+- **All or nothing.** If a step fails, every file goes back. If the process is killed, `doctor` says so, and the next `update` or `rollback` puts the files back. If something stops the way back, such as a full disk, the message names the files, and `rollback ID` finishes once the cause is gone.
 - **Your edits stay.** If you changed a file, the command stops, names it and says what to do.
 - **Git may take an update back.** After `git restore` or on another branch, `history` says that the update is not in place. It then holds nothing, and `rollback ID` closes it.
 - **Limits stay.** An update cannot change the policy, the guard, its cases or hooks. It cannot give a subagent `access: run`, which means a shell, but it can take it away. In a skill it changes only the text: not `allowed-tools`, `hooks` or other settings, not the commands that run when the skill loads, and not the scripts they use.

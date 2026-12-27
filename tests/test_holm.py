@@ -963,6 +963,78 @@ class Updates(Project):
         holm.rollback(self.root, "package")
         self.assertEqual(self.snapshot(), before)
 
+    def failing_writes(self, error, fails):
+        """Replace holm.write with one that raises when `fails(path)` says so."""
+        original = holm.write
+
+        def write(path, data):
+            if fails(path):
+                raise error
+            original(path, data)
+        return unittest.mock.patch.object(holm, "write", write)
+
+    def test_a_closed_folder_does_not_stop_the_way_back(self):
+        package, before = self.everything(), self.snapshot()
+        closed = PermissionError(13, "Permission denied")
+        with self.failing_writes(closed, lambda path: path.parent.name == "agents" and ".codex" in path.parts):
+            with self.assertRaisesRegex(ValueError, "Permission denied(.|\\n)*Everything was put back"):
+                holm.update(self.root, package)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.states(), [])
+
+    def test_a_full_disk_is_reported_and_can_be_repaired(self):
+        package, before, waiting = self.everything(), self.snapshot(), 0
+        for step in range(1, 100):
+            calls = iter(range(1, 1000))
+            with self.failing_writes(OSError(28, "No space left on device"), lambda path: next(calls) >= step):
+                try:
+                    holm.update(self.root, package)
+                    break
+                except ValueError as error:
+                    message = str(error)
+            with self.subTest(step=step):
+                self.assertIn("No space left", message)
+                if holm.read_history(self.root)["pending"]:
+                    waiting += 1
+                    self.assertIn("is not finished", message)
+                    self.assertIn("run python3 .agents/bin/holm.py rollback package", message)
+                    self.assertNotIn("Everything was put back", message)
+                    self.assertFalse(os.path.lexists(self.root / self.NEW))  # what needs no space goes first
+                    self.assertEqual(holm.rollback(self.root, "package"), "undone")
+                else:
+                    self.assertIn("Everything was put back", message)
+                self.assertEqual(self.snapshot(), before)
+        self.assertGreater(waiting, 3)
+
+    def test_one_file_that_cannot_go_back_does_not_keep_the_others(self):
+        package, before, stuck = self.everything(), self.snapshot(), self.root / self.FIX
+        started = []
+
+        def stop(root):
+            started.append(True)
+            raise OSError("stop")
+        with unittest.mock.patch.object(holm, "sync", stop), \
+                self.failing_writes(PermissionError(13, "Permission denied"), lambda path: started and path == stuck):
+            with self.assertRaisesRegex(ValueError, "stop(.|\\n)*fix-bug/SKILL.md .Permission denied.(.|\\n)*not finished"):
+                holm.update(self.root, package)
+        after = self.snapshot()
+        self.assertEqual([name for name in {*before, *after} if before.get(name) != after.get(name)], [self.FIX])
+        self.assertEqual(holm.rollback(self.root, "package"), "undone")
+        self.assertEqual(self.snapshot(), before)
+
+    def test_a_lost_copy_does_not_matter_when_the_file_is_back(self):
+        package = self.package({self.FIX: self.text(self.FIX) + "\nBetter.\n"})
+        main, before = self.commit("main"), self.snapshot()
+        self.assertTrue(self.killed_at(5, f"holm.update(Path({str(self.root)!r}), Path({str(package)!r}))"))
+        self.assertTrue(holm.read_history(self.root)["pending"])
+        self.assertNotEqual(self.snapshot(), before)
+        shutil.rmtree(self.root / holm.UPDATES / "package")
+        with self.assertRaisesRegex(ValueError, "missing or damaged.*fix-bug/SKILL.md.*Git"):
+            holm.rollback(self.root, "package")
+        self.checkout(main)
+        self.assertEqual(holm.rollback(self.root, "package"), "undone")
+        self.assertEqual(self.snapshot(), before)
+
     def test_a_damaged_copy_stops_the_rollback(self):
         holm.update(self.root, self.package({self.FIX: self.text(self.FIX) + "\nBetter.\n"}))
         before = self.snapshot()
