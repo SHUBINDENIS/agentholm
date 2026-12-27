@@ -834,6 +834,105 @@ class Updates(Project):
         run(kit, "init", str(self.root))
         self.assertIn("From the release.", self.text(self.FIX))
 
+    def commit(self, name):
+        """What Git would have: every file of the project except the state folder."""
+        copy = self.root.parent / name
+        shutil.copytree(self.root, copy, symlinks=True, ignore=shutil.ignore_patterns("state"))
+        return copy
+
+    def checkout(self, copy):
+        """What `git switch` or `git restore .` does: the files change, the state folder stays."""
+        for path in [*self.root.iterdir(), *(self.root / ".agents").iterdir()]:
+            if path.name not in (".agents", "state"):
+                holm.remove(path)
+        shutil.copytree(copy, self.root, symlinks=True, dirs_exist_ok=True)
+
+    def test_an_update_on_another_branch_holds_nothing_here(self):
+        kit, before, main = self.release(), self.snapshot(), self.commit("main")
+        package = self.everything()
+        holm.update(self.root, package)
+        branch = self.commit("branch")
+        self.checkout(main)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.states(), [("package", "installed, but not in place")])
+        self.assertEqual(holm.update(self.root, package)[0], "gone")
+        self.assertEqual(self.snapshot(), before)
+        result = holm.init(self.root, kit)
+        holm.sync(self.root)
+        self.assertEqual((result["held"], result["kept"], result["gone"]), ({}, [], ["package"]))
+        self.assertIn("From the release.", self.text(self.FIX))
+        self.assertEqual(self.problems(), [])
+        self.checkout(branch)  # there the update is in place, and can be rolled back exactly
+        self.assertEqual(self.states(), [("package", "installed")])
+        self.assertEqual(holm.rollback(self.root, "package"), "new")
+        self.assertEqual(self.snapshot(), before)
+
+    def test_rollback_closes_an_update_that_git_took_back(self):
+        kit, before, main = self.release(), self.snapshot(), self.commit("main")
+        holm.update(self.root, self.everything())
+        self.checkout(main)
+        self.assertEqual(holm.rollback(self.root, "package"), "closed")
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.states(), [("package", "rolled-back")])
+
+        holm.update(self.root, self.package({self.FIX: self.text(self.FIX) + "\nBetter.\n"}, "one-file"))
+        shutil.copy2(main / self.FIX, self.root / self.FIX)  # git restore of one file; the manifest stays behind
+        self.assertEqual(holm.rollback(self.root, "one-file"), "closed")
+        self.assertEqual(self.snapshot(), before)
+
+        holm.update(self.root, self.package({self.FIX: self.text(self.FIX) + "\nOne.\n"}, "first"))
+        holm.update(self.root, self.package({self.FIX: self.text(self.FIX) + "\nTwo.\n"}, "second"))
+        self.checkout(main)
+        holm.init(self.root, kit)
+        holm.sync(self.root)
+        released = self.snapshot()
+        for ident in ("first", "second"):  # nothing lies on top of anything, so the order is free
+            self.assertEqual(holm.rollback(self.root, ident), "closed")
+        self.assertEqual(self.snapshot(), released)
+        self.assertEqual(self.problems(), [])
+
+    def test_messages_about_an_update_that_is_not_in_place(self):
+        kit, main = self.release(), self.commit("main")
+        package = self.package({self.FIX: self.text(self.FIX) + "\nBetter.\n"})
+        holm.update(self.root, package)
+        self.checkout(main)
+        for base, arguments, code, text in (
+                (self.root, ("history",), 0, "installed, but not in place"),
+                (self.root, ("update", str(package)), 1, "run python3 .agents/bin/holm.py rollback package"),
+                (kit, ("init", str(self.root)), 0, "update package is in the history, but its files are not in place"),
+                (self.root, ("rollback", "package"), 0, "was no longer in place")):
+            result = subprocess.run([sys.executable, "-B", str(base / ".agents/bin/holm.py"), *arguments],
+                                    capture_output=True, encoding="utf-8")
+            with self.subTest(arguments=arguments):
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertIn(text, result.stdout + result.stderr)
+
+    def test_the_only_copy_of_the_users_version_is_never_dropped(self):
+        main, path = self.commit("main"), self.root / self.FIX
+        path.write_bytes(path.read_bytes() + b"\nOurs, not committed.\n")
+        ours = self.snapshot()
+        holm.update(self.root, self.package({self.FIX: self.text(self.FIX) + "\nBetter.\n"}))
+        self.checkout(main)
+        before = self.snapshot()
+        with self.assertRaisesRegex(ValueError, "your own version.*fix-bug/SKILL.md.*updates/package.*run this again"):
+            holm.rollback(self.root, "package")
+        self.assertEqual(self.snapshot(), before)
+        path.unlink()  # moved aside, as the message says
+        self.assertEqual(holm.rollback(self.root, "package"), "new")
+        self.assertEqual(self.snapshot(), ours)
+
+    def test_a_version_moved_aside_frees_the_rollback(self):
+        before = self.snapshot()
+        holm.update(self.root, self.everything())
+        path = self.root / self.FIX
+        path.write_bytes(path.read_bytes() + b"\nOurs.\n")
+        with self.assertRaisesRegex(ValueError, "changed after the update.*fix-bug/SKILL.md.*Move your version"):
+            holm.rollback(self.root, "package")
+        self.assertIn("Ours.", self.text(self.FIX))
+        path.unlink()
+        self.assertEqual(holm.rollback(self.root, "package"), "new")
+        self.assertEqual(self.snapshot(), before)
+
     def test_a_damaged_copy_stops_the_rollback(self):
         holm.update(self.root, self.package({self.FIX: self.text(self.FIX) + "\nBetter.\n"}))
         before = self.snapshot()

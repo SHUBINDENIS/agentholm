@@ -73,6 +73,7 @@ A hash is SHA-256 of the content with CRLF read as LF, as in `manifest.json`, so
 - An `id` is used once in each copy of a project. Installing it again changes nothing, and after a rollback a new attempt needs a new `id`.
 - Updates to the same skill or subagent are rolled back from the latest to the earliest.
 - `init` leaves a skill or subagent with an active update whole, including files that the update removed or the release adds. Mixing two versions could break the skill and would block the rollback.
+- History belongs to the folder, files to a branch. So an update counts as active only while its files are in place. If every file is known without the update, it holds nothing, and `rollback` only closes the history. A file with unknown content may be someone's work: `rollback` stops, names it and the kept copy, and goes on once the file is moved aside. It also stops if the version from before the update was the project's own and is left only in the kept copy.
 - `.agents/state/updates/` holds the history and the earlier files. If you delete it, the updates stay but can no longer be rolled back.
 
 ## Adding an agent

@@ -130,7 +130,9 @@ def init(target, source, skills=None, dry=False):
         raise ValueError(f"{target}: {unfinished(target)}")
     manifest = load(target / MANIFEST) or {}
     known = manifest.get("files", {})
-    active = [e for e in reversed(read_history(target)["updates"]) if e["state"] == "installed"]  # latest first
+    journal = read_history(target)
+    places = standing(target, journal["updates"])  # latest first
+    active = [e for e in reversed(journal["updates"]) if places.get(e["id"], "gone") != "gone"]
     owners = {}  # a skill or subagent stays whole: half an update could neither work nor be rolled back
     for entry in active:
         for part in {unit(name) for name in entry["files"]}:
@@ -170,7 +172,8 @@ def init(target, source, skills=None, dry=False):
         if ".agents/state/" not in text.splitlines():
             write(ignore, ((text.rstrip("\n") + "\n" if text else "") + ".agents/state/\n").encode("utf-8"))
     undo = [e["id"] for e in active if any(e["id"] in ids for ids in held.values())]
-    return {"installed": installed, "kept": kept, "held": held, "undo": undo, "created": created}
+    gone = [ident for ident, place in places.items() if place == "gone"]
+    return {"installed": installed, "kept": kept, "held": held, "undo": undo, "gone": gone, "created": created}
 
 
 # ---------------------------------------------------------------------- sync
@@ -693,6 +696,30 @@ def unfinished(root):
     return entry and f"update {entry['id']} did not finish; run python3 .agents/bin/holm.py rollback {entry['id']}"
 
 
+def standing(root, updates):
+    """Where the files of each installed update are now, latest first: "installed", "gone" or "changed".
+
+    Files also leave through Git, by a restore or another branch, and the history does not hear of it.
+    "gone" means that every file is known without the update. Anything unknown may be the user's work."""
+    kit = (load(root / MANIFEST) or {}).get("files", {})
+    result, covered = {}, set()
+    for entry in reversed(updates):
+        if entry["state"] != "installed":
+            continue
+        seen = {name: look(root / name) for name in entry["files"] if name not in covered}
+        known = {name: {e["files"][name]["before"] for e in updates if name in e["files"]}
+                 | ({kit[name]} if name in kit else set()) for name in seen}
+        if all(value == entry["files"][name]["after"] for name, value in seen.items()):
+            result[entry["id"]] = "installed"
+        elif all(value != entry["files"][name]["after"] and value in known[name] for name, value in seen.items()):
+            result[entry["id"]] = "gone"
+            continue
+        else:
+            result[entry["id"]] = "changed"
+        covered.update(entry["files"])  # an earlier update is under this one
+    return result
+
+
 @contextlib.contextmanager
 def lock(root):
     """One update at a time. The system drops the lock when the process ends, however it ends."""
@@ -840,7 +867,8 @@ def update(root, package, dry=False):
         recover(root, journal)
         for entry in journal["updates"]:
             if entry["id"] == info["id"]:
-                return entry["state"], entry, {}
+                gone = standing(root, journal["updates"]).get(entry["id"]) == "gone"
+                return "gone" if gone else entry["state"], entry, {}
         problems = broken(root)
         if problems:
             raise ValueError("fix what doctor reports first:\n" + "\n".join(problems))
@@ -895,30 +923,46 @@ def rollback(root, ident):
             raise ValueError(f"no update {ident!r} in the history of this copy")
         if entry["state"] != "installed":
             return entry["state"]
-        units = {unit(name) for name in entry["files"]}
+        places, units = standing(root, updates), {unit(name) for name in entry["files"]}
         later = [e["id"] for e in updates[updates.index(entry) + 1:]
-                 if e["state"] == "installed" and units & {unit(name) for name in e["files"]}]
+                 if places.get(e["id"], "gone") != "gone" and units & {unit(name) for name in e["files"]}]
         if later:
             raise ValueError("a later update changed the same skill or subagent; roll it back first: " + later[-1])
-        changed = [name for name, item in entry["files"].items() if look(inside(root, name)) != item["after"]]
-        if changed:
+        files, saved, store = entry["files"], entry["saved"], f"{UPDATES}/{entry['backup']}"
+        seen = {name: look(inside(root, name)) for name in files}
+        old = (load(root / store / saved[MANIFEST].get("copy", "none")) or {}).get("files", {})
+        gone = places[ident] == "gone"  # nothing to return, only the history to close
+
+        def copies(names):
+            return ", ".join(f"{name} (kept in {store}/{saved[name]['copy']})" if "copy" in saved[name] else name
+                             for name in names)
+        if gone:
+            own = [name for name, item in files.items()
+                   if item["before"] and item["before"] not in (seen[name], old.get(name))]
+            if own:
+                raise ValueError("nothing was rolled back. The update is no longer in place, but your own version from "
+                                 f"before it exists only as a copy: {copies(own)}. Move the current file aside and "
+                                 "run this again to get your version back")
+        changed = [name for name, item in files.items() if seen[name] not in (None, item["before"], item["after"])]
+        if changed and not gone:
             raise ValueError("nothing was rolled back, because these files were changed after the update: "
-                             f"{', '.join(changed)}. The earlier versions are in {UPDATES}/{entry['backup']}")
-        stale = drift(root)
+                             f"{copies(changed)}. Move your version of each file aside and run this again")
+        stale = [name for name in drift(root)
+                 if name not in saved or look(root / name) not in (saved[name]["was"], saved[name]["now"])]
         if stale:
             raise ValueError("nothing was rolled back, because generated files were edited or are out of date: "
                              f"{', '.join(stale)}. Save your edits, run holm.py sync and try again")
         with all_or_nothing(root, journal, entry, ident + "+rollback"):
-            keep(root, journal, entry["saved"])
-            exact = [name for name, item in entry["saved"].items() if look(root / name) == item["now"]]
-            put_back(root, entry, exact)
-            if MANIFEST not in exact:  # changed since by init or sync, so return only the lines of this update
-                kept = entry["saved"][MANIFEST].get("copy")
-                old = load(root / UPDATES / entry["backup"] / kept)["files"] if kept else {}
+            keep(root, journal, saved)
+            exact = [name for name in saved if name not in files and look(root / name) == saved[name]["now"]]
+            put_back(root, entry, exact + [name for name in files if not gone])
+            if MANIFEST not in exact:  # changed since by init, sync or Git, so return only the lines of this update
                 manifest = load(root / MANIFEST) or {"version": VERSION, "files": {}}
-                known = {name: value for name, value in manifest["files"].items() if name not in entry["files"]}
-                known.update({name: old[name] for name in entry["files"] if name in old})
-                order = dict.fromkeys([*old, *known])  # the earlier order, so that the bytes match too
+                known = {name: value for name, value in manifest["files"].items()
+                         if name not in files or (gone and value != files[name]["after"])}
+                known.update({name: old[name] for name in files if name in old and name not in known})
+                # The order of the version that stays or returns, so that the bytes match too.
+                order = dict.fromkeys([*(manifest["files"] if gone else old), *known])
                 manifest["files"] = {name: known[name] for name in order if name in known}
                 write(root / MANIFEST, dump(manifest))
             keep(root, journal, drift(root))
@@ -928,19 +972,17 @@ def rollback(root, ident):
             updates = [done if e is entry else e for e in updates]
             commit(root, updates)
         sweep(root, updates)
-        return "new"
+        return "closed" if gone else "new"
 
 
 def history(root):
     """Yield (id, version, channel, state, summary), oldest first."""
     journal = read_history(root)
-    latest = {name: e["id"] for e in journal["updates"] if e["state"] == "installed" for name in e["files"]}
+    places = standing(root, journal["updates"])
+    words = {"changed": "installed, files changed since", "gone": "installed, but not in place"}
     for e in journal["updates"]:
-        state = e["state"]
-        if state == "installed" and any(latest[name] == e["id"] and look(root / name) != item["after"]
-                                        for name, item in e["files"].items()):
-            state = "installed, files changed since"
-        yield e["id"], e["version"], e["channel"], state, e["summary"]
+        state = places.get(e["id"], e["state"])
+        yield e["id"], e["version"], e["channel"], words.get(state, state), e["summary"]
     entry = journal["pending"]
     if entry:
         yield entry["id"], entry["version"], "-", "not finished", unfinished(root)
@@ -1106,6 +1148,8 @@ def main(argv=None):
             print("To take this release's version instead, run in the project and then repeat init:")
             for ident in result["undo"]:
                 print("  python3 .agents/bin/holm.py rollback", ident)
+        for ident in result["gone"]:
+            print(f"update {ident} is in the history, but its files are not in place, so nothing is held for it")
         if not args.dry_run:
             print("generated", len(sync(target)[0]), "adapter files")
             print("Next: fill in AGENTS.md, then run python3 .agents/bin/holm.py doctor")
@@ -1137,6 +1181,10 @@ def main(argv=None):
         name =f"{info['id']} {info['version']}"
         if state == "rolled-back":
             raise ValueError(f"{name} was rolled back here. A new attempt needs a new id")
+        if state == "gone":
+            raise ValueError(f"{name} is in the history, but its files are not in place: Git may have restored the "
+                             "earlier ones, or the update is on another branch. To close it here, run python3 "
+                             f".agents/bin/holm.py rollback {info['id']}. A new attempt needs a new id")
         if state == "installed":
             print(name, "is already installed; nothing changed")
             return 0
@@ -1148,6 +1196,8 @@ def main(argv=None):
     elif args.action == "rollback":
         print(args.id, {"new": "rolled back; the earlier files are in place",
                         "undone": "had not finished; the earlier files are in place",
+                        "closed": "was no longer in place, so its files were left as they are and the history is "
+                                  "closed. If another branch has this update, undo it there with Git",
                         "rolled-back": "was already rolled back; nothing changed"}[rollback(root, args.id)])
         for problem in broken(root):
             print("doctor:", problem)
