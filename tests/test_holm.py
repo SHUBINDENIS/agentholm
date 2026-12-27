@@ -76,6 +76,34 @@ class Install(Project):
             self.assertIn("Ours.", changed.read_text("utf-8"))
         self.assertIn("New line.", (self.root / ".agents/skills/fix-bug/SKILL.md").read_text("utf-8"))
 
+    def test_upgrade_removes_a_rule_that_the_release_dropped(self):
+        kit = self.root.parent / "kit"
+        for name in (".agents", "templates"):
+            shutil.copytree(ROOT / name, kit / name, ignore=shutil.ignore_patterns("state"))
+        for name, key, field in (("policy", "commands", "id"), ("evals/guard", "cases", "rule")):
+            data = json.loads((kit / f".agents/{name}.json").read_text("utf-8"))
+            data[key] = [item for item in data[key] if item.get(field) != "publish-package"]
+            holm.write(kit / f".agents/{name}.json", holm.dump(data))
+        path = self.root / ".claude/settings.json"
+        # The second rule is also in the kit. The project had it first, so it stays when the kit drops it.
+        mine = {"model": "x", "permissions": {"allow": ["Bash(ls:*)"], "ask": ["Bash(make:*)", "Bash(docker push:*)"]}}
+        holm.write(path, holm.dump(mine))
+        self.install()
+        settings = self.read(".claude/settings.json")
+        self.assertIn("Bash(npm publish:*)", settings["permissions"]["ask"])
+        settings["permissions"]["ask"].append("Bash(make deploy:*)")
+        holm.write(path, holm.dump(settings))
+
+        holm.init(self.root, kit)
+        holm.sync(self.root)
+        rules = holm.native_rules(json.loads((kit / ".agents/policy.json").read_text("utf-8")))["ask"]
+        after = self.read(".claude/settings.json")
+        self.assertCountEqual(after["permissions"].pop("ask"),
+                              ["Bash(make:*)", "Bash(docker push:*)", "Bash(make deploy:*)", *rules])
+        del settings["permissions"]["ask"]
+        self.assertEqual(after, settings)
+        self.assertEqual(self.problems(), [])
+
     def test_choice_of_skills_and_dry_run(self):
         holm.init(self.root, ROOT, dry=True)
         self.assertEqual(list(self.root.iterdir()), [])
@@ -100,6 +128,16 @@ class Adapters(Project):
         holm.write(self.root / ".agents/policy.json", holm.dump(policy))
         holm.sync(self.root)
         self.assertEqual((self.root / ".claude/settings.json").read_bytes(), before)
+
+    def test_a_sync_that_stopped_halfway_still_knows_its_rules(self):
+        holm.init(self.root, ROOT)
+        (self.root / ".codex").write_text("in the way")
+        with self.assertRaises(OSError):
+            holm.sync(self.root)
+        self.assertTrue((self.root / ".claude/settings.json").is_file())
+        (self.root / ".codex").unlink()
+        holm.sync(self.root)
+        self.assertEqual(self.read(holm.MANIFEST)["claude"], holm.native_rules(self.read(".agents/policy.json")))
 
     def test_removed_skill_and_foreign_skill(self):
         self.install()
